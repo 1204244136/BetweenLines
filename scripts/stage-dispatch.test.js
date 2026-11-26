@@ -382,3 +382,80 @@ test("阶段等待仅汇总未熔断通道，已经熔断的预设不遮住剩�
   assert.equal(state.waitReason, "rate_limit");
   assert.equal(state.retryAt, state.presets.find((item) => item.presetId === "waiting").retryAt);
 });
+
+test("已熔断预设的活跃配额归零，阶段当前并发仅统计未熔断预设", (t) => {
+  const { dispatcher } = fixture(t, [preset("broken"), preset("healthy")]);
+  dispatcher.enqueue(Array.from({ length: 24 }, (_, index) => ({ index: index + 1 })));
+  const before = dispatcher.snapshot();
+  assert.equal(before.concurrency, 6);
+  assert.equal(before.concurrencyMax, 6);
+
+  let brokenFailures = 0;
+  while (brokenFailures < 10) {
+    const taken = dispatcher.take();
+    if (!taken) break;
+    if (taken.item.presetId === "healthy") {
+      dispatcher.feedback(taken.request, { kind: "success" });
+      dispatcher.release(taken.request, { ok: true });
+      continue;
+    }
+    brokenFailures += 1;
+    dispatcher.feedback(taken.request, { kind: "failure", error: { httpStatus: 500, message: "server error" } });
+    dispatcher.release(taken.request, { ok: false });
+  }
+
+  let state = dispatcher.snapshot();
+  const broken = state.presets.find((item) => item.presetId === "broken");
+  const healthy = state.presets.find((item) => item.presetId === "healthy");
+  assert.equal(broken.breakerTripped, true);
+  assert.equal(broken.quota, 0, "已熔断预设的活跃配额必须归零");
+  assert.ok(healthy.quota >= 3);
+  assert.equal(state.concurrency, healthy.quota, "阶段当前并发不能包含已熔断预设的残留配额");
+  assert.equal(state.concurrencyMax, 6, "配置并发上限保持不变");
+
+  for (let count = 0; count < 10; count += 1) {
+    const taken = dispatcher.take();
+    if (!taken) break;
+    dispatcher.feedback(taken.request, { kind: "fatal", error: { httpStatus: 401, message: "unauthorized" } });
+    dispatcher.release(taken.request, { ok: false });
+    break;
+  }
+
+  state = dispatcher.snapshot();
+  assert.equal(state.breakerBroken, true);
+  assert.equal(state.presets.every((item) => item.quota === 0), true);
+  assert.equal(state.concurrency, 0, "全部预设熔断后阶段当前并发应降至 0");
+  assert.equal(state.concurrencyMax, 6, "全部熔断仍保留配置上限");
+});
+
+test("按 rate-limit 反馈处理大量在途超限响应时只做退避降速，不计入错误率熔断窗口", (t) => {
+  const { dispatcher, clock } = fixture(t, [{ ...preset("wb"), concurrency: 12, maxConcurrency: 12 }]);
+  dispatcher.enqueue(Array.from({ length: 12 }, (_, index) => ({ index: index + 1 })));
+  const wbError = {
+    httpStatus: 502,
+    message: 'HTTP 502: {"error":{"code":null,"message":"WorkBuddy: too many plugin calls are in flight; try again shortly"}}',
+  };
+
+  for (let index = 0; index < 12; index += 1) {
+    let taken = dispatcher.take();
+    if (!taken) {
+      const waitUntil = dispatcher.snapshot().retryAt;
+      assert.ok(waitUntil > clock.now(), "限流后应进入退避等待窗口");
+      clock.advance(waitUntil - clock.now() + 1);
+      taken = dispatcher.take();
+    }
+    assert.ok(taken, `第 ${index + 1} 次应可派发请求`);
+    const fb = dispatcher.feedback(taken.request, { kind: "rate-limit", error: wbError, rateLimitReason: "并发超限" });
+    dispatcher.release(taken.request, { ok: false });
+    assert.equal(fb.retry, true);
+    // 将刚回队头的重试行移到队尾，确保 12 次超限分散在 12 个不同行上以验证超过 minimumSamples 不触发错误率熔断
+    const rest = dispatcher.drainPending();
+    if (rest.length > 1) dispatcher.enqueue([...rest.slice(1), rest[0]]);
+    assert.equal(dispatcher.snapshot().presets[0].breakerTripped, false);
+    assert.equal(dispatcher.snapshot().presets[0].breakerState, "closed");
+  }
+
+  const after = dispatcher.snapshot();
+  assert.equal(after.breakerBroken, false);
+  assert.equal(after.concurrency, 1, "连续限流应下调到 1 并发而非错误率熔断");
+});

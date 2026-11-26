@@ -129,7 +129,7 @@ function createStagePipelines(value = {}) {
     // 看起来就像「阶段二没干活、阶段三抢跑」。这份计数只服务运行中的实时显示。
     reviewed: Math.max(0, Number(stage.reviewed) || 0),
     attitudes: normalizeAttitudes(stage.attitudes),
-    concurrency: stage.concurrency != null ? Math.max(1, Number(stage.concurrency) || 1) : null,
+    concurrency: stage.concurrency != null ? Math.max(0, Number(stage.concurrency) || 0) : null,
     // 并发上限（面板上的「并发上限」）；concurrency 是调度器当前实际放行的并发。
     concurrencyMax: stage.concurrencyMax != null ? Math.max(1, Number(stage.concurrencyMax) || 1) : null,
     // 阶段多预设时：这一阶段有几个预设、其中几个已经顶到自己的并发上限。

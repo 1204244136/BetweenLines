@@ -88,7 +88,7 @@ function classifyAiError(input) {
   }
   // 3. 频控限流：429/503/529 与服务端 isConcurrencyOrRateLimitError 同口径（503/529 算过载，不算 5xx）。
   if (status === 429 || status === 503 || status === 529) return "rate_limit";
-  if (/rate_limit|rate limit|too many requests|resource_exhausted|overloaded|concurrency_limit|quota[_ -]exceeded|exceeded (?:your )?(?:current )?quota|requests? per (?:minute|second|hour|day)|tokens? per minute|\brpm\b|\btpm\b|频控|限流|频次超限|并发超限|额度频控|重试上限|速率限制|负载过高|请求受限|服务暂时不可用/.test(haystack)) {
+  if (/rate_limit|rate limit|too many requests|too many plugin calls|too many (?:[\w-]+\s+){0,3}(?:calls|requests)(?: are)? in[- ]flight|too many in[- ]flight (?:calls|requests)|too many concurrent (?:requests|calls|connections)|resource_exhausted|overloaded|concurrency_limit|quota[_ -]exceeded|exceeded (?:your )?(?:current )?quota|requests? per (?:minute|second|hour|day)|tokens? per minute|\brpm\b|\btpm\b|频控|限流|频次超限|并发超限|额度频控|重试上限|速率限制|负载过高|请求受限|服务暂时不可用/.test(haystack)) {
     return "rate_limit";
   }
   // 4. 超时

@@ -6,6 +6,15 @@ const { makeHtml } = require("./build-compare");
 const { createWorkbench, createClientFixture, storageFixture, toastMessages, addPoolPreset } = require("./workbench-fixture");
 const { createStageMetrics, createStagePipelines } = require("../src/workbenches/translation-compare/ai/stage-results");
 
+test("阶段流水线状态归一：全部预设熔断时允许保留 concurrency 为 0", () => {
+  const normalized = createStagePipelines({
+    stage1: { inFlight: 0, pending: 10, concurrency: 0, concurrencyMax: 6, presetCount: 2, breakerBroken: true },
+  });
+  assert.equal(normalized.stage1.concurrency, 0);
+  assert.equal(normalized.stage1.concurrencyMax, 6);
+  assert.equal(normalized.stage1.breakerBroken, true);
+});
+
 function configureStageModels(ui, stages = []) {
   ui.storage.setItem("translation-compare-ai-presets-v2", JSON.stringify([
     { id: "preset-s1", name: "初审", protocol: "compatible", baseUrl: "https://example.invalid/v1", model: "initial-model" },

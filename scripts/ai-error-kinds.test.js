@@ -63,6 +63,23 @@ test("异常归类：普通频控、过载及 RPM/TPM 不误判为账单额度�
   assert.equal(classifyAiError("调用失败：request_id=job-402-test，未知故障。"), "unknown");
 });
 
+test("异常归类：HTTP 502 携带在途并发超限语义归为 rate_limit，普通 502 保持 server_error", () => {
+  for (const failure of [
+    {
+      httpStatus: 502,
+      message: 'HTTP 502: {"error":{"code":null,"message":"WorkBuddy: too many plugin calls are in flight; try again shortly"}}',
+    },
+    'HTTP 502: {"error":{"code":null,"message":"WorkBuddy: too many plugin calls',
+    { httpStatus: 502, message: "Too many in-flight requests, please retry later" },
+    { httpStatus: 502, message: "Too many concurrent requests" },
+  ]) assert.equal(classifyAiError(failure), "rate_limit", JSON.stringify(failure));
+
+  for (const failure of [
+    { httpStatus: 502, message: "HTTP 502: Bad Gateway" },
+    "调用失败：网关错误（HTTP 502）",
+  ]) assert.equal(classifyAiError(failure), "server_error", JSON.stringify(failure));
+});
+
 test("异常归类：客户端的备注文本同样能落到对应类别", () => {
   assert.equal(classifyAiError("调用失败：请求超时，网络连接超时或模型响应过慢。"), "timeout");
   assert.equal(classifyAiError("调用失败（频控限制已达重试上限）：请求受限或额度不足（HTTP 429）。"), "rate_limit");

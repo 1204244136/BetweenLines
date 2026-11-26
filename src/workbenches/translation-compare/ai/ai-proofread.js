@@ -1467,6 +1467,8 @@ function isConcurrencyOrRateLimitError(error) {
     "rate limit",
     "ratelimit",
     "too many requests",
+    "too many plugin calls",
+    "too many concurrent",
     "requests per minute",
     "requests per second",
     "requests per day",
@@ -1488,7 +1490,8 @@ function isConcurrencyOrRateLimitError(error) {
     "try again in ",
   ];
 
-  return rateLimitPatterns.some((pattern) => textToCheck.includes(pattern));
+  return rateLimitPatterns.some((pattern) => textToCheck.includes(pattern))
+    || /\btoo many\s+(?:[\w-]+\s+){0,3}(?:calls|requests)(?:\s+are)?\s+in[\s-]+flight\b|\btoo many\s+in[\s-]+flight\s+(?:calls|requests)\b/.test(textToCheck);
 }
 
 function parseRateLimitReason(error) {
@@ -1497,7 +1500,7 @@ function parseRateLimitReason(error) {
   if (error.httpStatus === 529) return "HTTP 529 服务过载";
   if (error.httpStatus === 503) return "HTTP 503 服务暂时不可用";
   const text = [error.message, error.responseBody].filter(Boolean).join(" ");
-  if (/concurrency/i.test(text)) return "并发超限";
+  if (/concurrency|too many\s+(?:[\w-]+\s+){0,3}(?:calls|requests)|too many\s+in[\s-]+flight|too many\s+concurrent/i.test(text)) return "并发超限";
   if (/tokens? per minute|tpm/i.test(text)) return "Token 速率限制 (TPM)";
   if (/requests? per|rpm/i.test(text)) return "请求速率限制 (RPM)";
   if (/quota/i.test(text)) return "额度频控限制";
@@ -1684,6 +1687,7 @@ async function runQueue(queue, allRows, config, labels, stageItems = {}) {
       const waiting = upstream && links[stage] && status.stageControls[upstream].running;
       control.running = Boolean(state.inFlight || (!control.stopRequested && activeStages.has(stage) && (state.pending || waiting)));
     }
+    syncConcurrency();
   }
   breakerRuntime.syncQueues = syncStagePipelineQueues;
   syncStagePipelineQueues();

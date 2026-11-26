@@ -41,7 +41,13 @@ function createStageDispatch({
   });
   for (const item of pool.state.values()) current.get(item.presetId).item = item;
 
-  const quota = () => pool.totalQuota() || fallback.currentConcurrency;
+  const activeQuota = (generation) => (generation && !generation.trip && generation.item ? pool.quotaOf(generation.item) : 0);
+  const quota = () => {
+    if (!current.size) return fallback.currentConcurrency;
+    let total = 0;
+    for (const generation of current.values()) total += activeQuota(generation);
+    return total;
+  };
   const quotaMax = () => pool.totalMaxQuota() || fallback.maxConcurrency;
   const rowIndexOf = (item) => item.row?.index ?? item.index;
   const tag = (channel) => channel.presetLabel ? `${label}·${channel.presetLabel}：` : (stageKey === "stage1" ? "" : `${label}：`);
@@ -287,6 +293,7 @@ function createStageDispatch({
         const waiting = !disposed && (pending.length > 0 || includeIdleWait) && !generation.trip && generation.channel.backoffUntil > timestamp;
         return {
           ...item,
+          quota: generation.trip ? 0 : item.quota,
           breakerState,
           breakerTripped: Boolean(generation.trip),
           waitReason: waiting ? (breakerState === "open" ? "cooldown" : "rate_limit") : "",

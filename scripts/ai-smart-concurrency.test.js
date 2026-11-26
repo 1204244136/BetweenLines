@@ -126,6 +126,17 @@ test("智能并发：错误检测准确识别速率限制、过载与并发信�
   assert.equal(parseRateLimitReason({ httpStatus: 529 }), "HTTP 529 服务过载");
   assert.equal(parseRateLimitReason({ message: "concurrency limit exceeded" }), "并发超限");
   assert.equal(parseRateLimitReason({ message: "exceeded tokens per minute" }), "Token 速率限制 (TPM)");
+
+  // WorkBuddy HTTP 502 in-flight concurrency saturation vs plain 502 Bad Gateway
+  const workbuddy502 = {
+    httpStatus: 502,
+    message: 'HTTP 502: {"error":{"code":null,"message":"WorkBuddy: too many plugin calls are in flight; try again shortly"}}',
+  };
+  assert.equal(isConcurrencyOrRateLimitError(workbuddy502), true);
+  assert.equal(parseRateLimitReason(workbuddy502), "并发超限");
+  assert.equal(isConcurrencyOrRateLimitError({ httpStatus: 502, message: "HTTP 502: Bad Gateway" }), false);
+  assert.equal(isConcurrencyOrRateLimitError({ message: "Too many in-flight calls" }), true);
+  assert.equal(isConcurrencyOrRateLimitError({ message: "Too many concurrent requests" }), true);
 });
 
 test("智能并发：余额或账单额度不足不进入频控退避", () => {

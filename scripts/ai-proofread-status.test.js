@@ -383,6 +383,128 @@ const passingDecisionBody = JSON.stringify({
   }) } }],
 });
 
+test("WorkBuddy 在途插件超限 HTTP 502 走限流退避重试而不触发 5xx 错误率熔断", async () => {
+  const { finished, requestCount } = await runProofreadAgainst({
+    label: "workbuddy-502-ratelimit",
+    rowCount: 4,
+    breaker: { concurrency: 1 },
+    respond(count, response) {
+      if (count <= 2) {
+        response.writeHead(502, { "retry-after": "0" });
+        response.end(JSON.stringify({
+          error: { code: null, message: "WorkBuddy: too many plugin calls are in flight; try again shortly" },
+        }));
+        return;
+      }
+      response.end(passingDecisionBody);
+    },
+  });
+
+  assert.equal(finished.running, false);
+  assert.equal(finished.stopRequested, false);
+  assert.equal(finished.errors, 0, "在途超限 502 应自动重试成功而不计为失败行");
+  assert.equal(finished.processed, 4);
+  assert.equal(finished.concurrencyLimits >= 2, true, "应触发频控退避计数");
+  assert.equal(requestCount, 6);
+  assert.equal(finished.presetPipelines.stage1[0].breakerTripped, false);
+  assert.equal(finished.logs.some((line) => /\[频控退避\].*并发超限/.test(line)), true);
+});
+
+test("共享池预设熔断后 status.currentConcurrency 与池/阶段并发即时剔除熔断预设配额", async () => {
+  clearProofreadCache();
+  const { project } = await publishModelRows("pool-trip-quota", 6);
+  const server = http.createServer((request, response) => {
+    let raw = "";
+    request.on("data", (chunk) => { raw += chunk; });
+    request.on("end", () => {
+      const payload = JSON.parse(raw || "{}");
+      response.setHeader("content-type", "application/json");
+      if (String(payload.model || "").startsWith("broken")) {
+        response.statusCode = 401;
+        response.end(JSON.stringify({ code: "USER_INACTIVE", message: "inactive" }));
+        return;
+      }
+      setTimeout(() => response.end(passingDecisionBody), 120);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+  try {
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}/v1`;
+    await startProofread({
+      protocol: "compatible",
+      baseUrl,
+      model: "healthy-model",
+      proofreadMode: "bilingual",
+      poolEnabled: true,
+      poolMode: "normal",
+      presetPool: [
+        { presetId: "broken", name: "故障预设", protocol: "compatible", baseUrl, model: "broken-model", concurrency: 6, stages: ["stage1"] },
+        { presetId: "healthy", name: "健康预设", protocol: "compatible", baseUrl, model: "healthy-model", concurrency: 4, stages: ["stage1"] },
+      ],
+      projectKey: project.projectKey,
+      rowsSignature: project.rowsSignature,
+    });
+    let midRun = null;
+    const deadline = Date.now() + 5000;
+    while (clientStatus({ includeResults: false }).running && Date.now() < deadline) {
+      const snap = clientStatus({ includeResults: false });
+      const midBroken = snap.presetPipelines?.stage1?.find((item) => item.presetId === "broken");
+      if (!midRun && snap.running && midBroken?.breakerTripped) midRun = snap;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(midRun, "应能在运行过程中观测到故障预设熔断后的实时并发收敛");
+    const midBroken = midRun.presetPipelines.stage1.find((item) => item.presetId === "broken");
+    const midHealthy = midRun.presetPipelines.stage1.find((item) => item.presetId === "healthy");
+    assert.equal(midBroken.breakerTripped, true);
+    assert.equal(midBroken.quota, 0);
+    assert.equal(midRun.poolRuntime.presets.find((item) => item.presetId === "broken").quota, 0);
+    assert.equal(midRun.currentConcurrency, midHealthy.quota);
+    assert.equal(midRun.poolRuntime.concurrency, midHealthy.quota);
+    assert.equal(midRun.stagePipelines.stage1.concurrency, midHealthy.quota);
+    assert.equal(midRun.concurrencyMax, 10);
+
+    const partialTrip = clientStatus({ includeResults: false });
+    const healthyPreset = partialTrip.presetPipelines.stage1.find((item) => item.presetId === "healthy");
+    assert.equal(partialTrip.currentConcurrency, healthyPreset.quota);
+    assert.equal(partialTrip.poolRuntime.concurrency, healthyPreset.quota);
+
+    clearProofreadCache();
+    const { project: allTripProject } = await publishModelRows("pool-all-trip-quota", 4);
+    await startProofread({
+      protocol: "compatible",
+      baseUrl,
+      model: "broken-a",
+      proofreadMode: "bilingual",
+      poolEnabled: true,
+      poolMode: "normal",
+      presetPool: [
+        { presetId: "broken-a", name: "故障A", protocol: "compatible", baseUrl, model: "broken-a", concurrency: 6, stages: ["stage1"] },
+        { presetId: "broken-b", name: "故障B", protocol: "compatible", baseUrl, model: "broken-b", concurrency: 4, stages: ["stage1"] },
+      ],
+      projectKey: allTripProject.projectKey,
+      rowsSignature: allTripProject.rowsSignature,
+    });
+    const allTripDeadline = Date.now() + 5000;
+    while (clientStatus({ includeResults: false }).running && Date.now() < allTripDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const allTripped = clientStatus({ includeResults: false });
+    assert.equal(allTripped.running, false);
+    assert.equal(allTripped.currentConcurrency, 0, "全部预设熔断时 currentConcurrency 必须降至 0");
+    assert.equal(allTripped.poolRuntime.concurrency, 0);
+    assert.equal(allTripped.stagePipelines.stage1.concurrency, null, "任务收尾停止后阶段流水线恢复未运行空态");
+    assert.equal(allTripped.presetPipelines.stage1.every((item) => item.quota === 0), true);
+    assert.equal(allTripped.concurrencyMax, 10);
+  } finally {
+    await new Promise((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
+  }
+});
+
 async function runProofreadAgainst({ label, rowCount, breaker, respond, rowsFor }) {
   clearProofreadCache();
   const { project, rows } = await publishModelRows(label, rowCount, rowsFor);

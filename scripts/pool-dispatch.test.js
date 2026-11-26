@@ -269,6 +269,35 @@ test("致命错误停用共享通道，另一预设继续全部阶段", (t) => {
   assert.equal(pool.stages.stage3.snapshot().breakerBroken, false);
 });
 
+test("共享池预设熔断后，该预设及阶段/池当前并发立即剔除其残留配额", (t) => {
+  const { pool } = fixture(t, [preset("broken", { concurrency: 3 }), preset("healthy", { concurrency: 3 })]);
+  const initialPool = pool.snapshot();
+  assert.equal(initialPool.concurrency, 6);
+  assert.equal(initialPool.concurrencyMax, 6);
+
+  pool.stages.stage1.enqueue(row(1));
+  finish(pool, pool.take(), "fatal", { httpStatus: 401, message: "unauthorized" });
+
+  let afterFirstTrip = pool.snapshot();
+  const broken = afterFirstTrip.presets.find((item) => item.presetId === "broken");
+  const healthy = afterFirstTrip.presets.find((item) => item.presetId === "healthy");
+  assert.equal(broken.breakerTripped, true);
+  assert.equal(broken.quota, 0);
+  assert.equal(afterFirstTrip.concurrency, healthy.quota);
+  assert.equal(pool.stages.stage1.snapshot().concurrency, healthy.quota);
+  assert.equal(afterFirstTrip.concurrencyMax, 6);
+
+  pool.stages.stage3.enqueue(stageItem(2));
+  finish(pool, pool.take(), "fatal", { httpStatus: 401, message: "unauthorized" });
+
+  const afterAllTripped = pool.snapshot();
+  assert.equal(afterAllTripped.breakerTrippedCount, 2);
+  assert.equal(afterAllTripped.concurrency, 0, "全部预设熔断后共享池当前并发应为 0");
+  assert.equal(pool.stages.stage1.snapshot().concurrency, 0);
+  assert.equal(pool.stages.stage3.snapshot().concurrency, 0);
+  assert.equal(afterAllTripped.concurrencyMax, 6);
+});
+
 test("限流后的收尾偏好不越过显式优先级", (t) => {
   const clock = fixture(t, [preset("limited", { stagePriorities: { stage1: 5, stage3: 1 } })], { priorityEnabled: true });
   const { pool } = clock;
