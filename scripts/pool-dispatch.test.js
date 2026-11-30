@@ -1,6 +1,9 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createPoolDispatch, POOL_STAGES, MAX_POOL_ROW_ATTEMPTS } = require("../src/workbenches/translation-compare/ai/pool-dispatch");
+const {
+  createPoolDispatch, POOL_STAGES, MAX_POOL_ROW_ATTEMPTS,
+  TIMEOUT_SCHEDULING_POLICY, resolveTimeoutPolicy,
+} = require("../src/workbenches/translation-compare/ai/pool-dispatch");
 const { CONCURRENCY_POLICY } = require("../src/workbenches/translation-compare/ai/concurrency-controller");
 
 function fixture(t, presets, options = {}) {
@@ -396,4 +399,253 @@ test("移除重加不清除本次池运行已观察到的拒答", (t) => {
   assert.equal(pool.canRetry("stage1", row(1)), false);
   assert.equal(pool.canRetry("stage2", stageItem(1)), true);
   assert.equal(pool.snapshot().presets[0].profile.refusals, 0);
+});
+
+test("速度感知选型：快慢预设形成样本后优先喂满快预设，相近速度保持均衡轮转", (t) => {
+  const clock = fixture(t, [preset("slow", { concurrency: 2 }), preset("fast", { concurrency: 2 })]);
+  const { pool } = clock;
+  pool.stages.stage1.enqueue([row(1), row(2), row(3), row(4)]);
+  const s1 = pool.take();
+  const f1 = pool.take();
+  assert.equal(s1.item.presetId, "slow");
+  assert.equal(f1.item.presetId, "fast");
+  clock.advance(200);
+  finish(pool, f1);
+  const f2 = pool.take();
+  assert.equal(f2.item.presetId, "fast");
+  clock.advance(200);
+  finish(pool, f2);
+  clock.advance(25000);
+  finish(pool, s1);
+
+  pool.stages.stage1.enqueue([row(5), row(6)]);
+  const nextA = pool.take();
+  const nextB = pool.take();
+  assert.equal(nextA.item.presetId, "fast");
+  assert.equal(nextB.item.presetId, "fast", "快预设未满配额前应优先承接");
+  finish(pool, nextA);
+  finish(pool, nextB);
+
+  const balancedClock = fixture(t, [preset("p1", { concurrency: 2 }), preset("p2", { concurrency: 2 })]);
+  balancedClock.pool.stages.stage1.enqueue([row(1), row(2), row(3), row(4)]);
+  const p1 = balancedClock.pool.take();
+  const p2 = balancedClock.pool.take();
+  balancedClock.advance(1000);
+  finish(balancedClock.pool, p1);
+  balancedClock.advance(80);
+  finish(balancedClock.pool, p2);
+  const b1 = balancedClock.pool.take();
+  const b2 = balancedClock.pool.take();
+  assert.notEqual(b1.item.presetId, b2.item.presetId, "相近延迟应继续轮转均衡");
+});
+
+test("近期延迟突变感知：EWMA 与窗口及时抬升近期延迟并让位给健康快预设", (t) => {
+  const clock = fixture(t, [preset("degraded", { concurrency: 2 }), preset("steady", { concurrency: 2 })]);
+  const { pool } = clock;
+  for (let i = 1; i <= 4; i += 1) {
+    pool.stages.stage1.enqueue([row(i * 10 + 1), row(i * 10 + 2)]);
+    const a = pool.take();
+    const b = pool.take();
+    clock.advance(500);
+    finish(pool, a);
+    finish(pool, b);
+  }
+  pool.stages.stage1.enqueue([row(101), row(102), row(103), row(104)]);
+  const d1 = pool.take();
+  const s1 = pool.take();
+  const degradedReq = d1.item.presetId === "degraded" ? d1 : s1;
+  const steadyReq = d1.item.presetId === "steady" ? d1 : s1;
+  clock.advance(500);
+  finish(pool, steadyReq);
+  clock.advance(30000);
+  finish(pool, degradedReq);
+  const degradedSnap = pool.snapshot().presets.find((item) => item.presetId === "degraded");
+  const steadySnap = pool.snapshot().presets.find((item) => item.presetId === "steady");
+  assert.ok(degradedSnap.recentLatencyMs > steadySnap.recentLatencyMs * 2);
+  const picked = pool.take();
+  assert.equal(picked.item.presetId, "steady");
+});
+
+test("重试优先换预设：同阶段同行失败后优先改派未尝试过的健康预设", (t) => {
+  const clock = fixture(t, [preset("a"), preset("b")]);
+  const { pool } = clock;
+  pool.stages.stage1.enqueue(row(1));
+  const first = pool.take();
+  assert.equal(first.item.presetId, "a");
+  clock.advance(200);
+  finish(pool, first, "failure", timeout);
+  pool.stages.stage1.enqueue(row(1));
+  const retry = pool.take();
+  assert.equal(retry.item.presetId, "b", "同一行超时后应优先派给未尝试过的预设 b");
+});
+
+test("尾单保护：快预设即将排空时不把最后待办交给慢预设，快预设全停用时慢预设兜底", (t) => {
+  const clock = fixture(t, [preset("fast", { concurrency: 2 }), preset("slow", { concurrency: 2 })]);
+  const { pool } = clock;
+  pool.stages.stage1.enqueue([row(1), row(2), row(3)]);
+  const f1 = pool.take();
+  const s1 = pool.take();
+  clock.advance(100);
+  finish(pool, f1);
+  const f2 = pool.take();
+  assert.equal(f2.item.presetId, "fast");
+  clock.advance(100);
+  finish(pool, f2);
+  clock.advance(30000);
+  finish(pool, s1);
+
+  pool.stages.stage1.enqueue([row(4), row(5)]);
+  const busyFast = pool.take();
+  assert.equal(busyFast.item.presetId, "fast");
+  assert.equal(pool.take().item.presetId, "fast");
+  pool.stages.stage1.enqueue(row(6));
+  assert.equal(pool.take(), null, "快预设在途且预计很快排空时，慢预设不得抢走尾单");
+
+  finish(pool, busyFast, "fatal", { httpStatus: 401, message: "unauthorized" });
+  const fallback = pool.take();
+  assert.equal(fallback.item.presetId, "slow", "快预设停用后慢预设必须立即接管兜底");
+});
+
+test("多预设超时冷却阶梯与并发软压制：存在替代预设时收紧配额与冷却，独苗立即兜底", (t) => {
+  const clock = fixture(t, [preset("slow", { concurrency: 4 }), preset("healthy", { concurrency: 4 })]);
+  const { pool } = clock;
+  pool.stages.stage1.enqueue([row(1), row(2), row(3), row(4)]);
+  const picks = [pool.take(), pool.take()];
+  const slowReq = picks.find((item) => item.item.presetId === "slow");
+  const healthyReq = picks.find((item) => item.item.presetId === "healthy");
+  finish(pool, healthyReq);
+
+  const fb1 = finish(pool, slowReq, "failure", Object.assign(new Error("timeout"), {
+    code: "REQUEST_TIMEOUT", adaptiveTimeout: true, adaptiveReason: "peer_baseline",
+  }));
+  assert.ok(fb1.events.some((event) => event.type === "log" && /\[超时调度\]/.test(event.message)));
+
+  let state = pool.snapshot().presets.find((item) => item.presetId === "slow");
+  assert.equal(state.waitReason, "cooldown");
+  assert.equal(state.retryAt, 10000 + TIMEOUT_SCHEDULING_POLICY.timeoutCooldownsMs[0]);
+  assert.equal(state.quota, 1, "起步 3 减半后为 1");
+
+  clock.advance(TIMEOUT_SCHEDULING_POLICY.timeoutCooldownsMs[0]);
+  // 占满 healthy 的当前配额，让已解除冷却的 slow 承接探测
+  pool.stages.stage1.enqueue([row(5), row(6), row(7), row(8), row(9)]);
+  const healthyBusy = [];
+  for (let i = 0; i < 3; i += 1) healthyBusy.push(pool.take());
+  assert.ok(healthyBusy.every((item) => item.item.presetId === "healthy"));
+  const slowProbe = pool.take();
+  assert.equal(slowProbe.item.presetId, "slow");
+  finish(pool, slowProbe, "failure", Object.assign(new Error("timeout"), {
+    code: "REQUEST_TIMEOUT", adaptiveTimeout: true, adaptiveReason: "peer_baseline",
+  }));
+  state = pool.snapshot().presets.find((item) => item.presetId === "slow");
+  assert.equal(state.retryAt, 10000 + TIMEOUT_SCHEDULING_POLICY.timeoutCooldownsMs[0] + TIMEOUT_SCHEDULING_POLICY.timeoutCooldownsMs[1]);
+
+  // 停用 healthy 后，slow 成为唯一健康预设，冷却必须立即失效以便兜底
+  finish(pool, healthyBusy[0], "fatal", { httpStatus: 401, message: "unauthorized" });
+  finish(pool, healthyBusy[1]);
+  finish(pool, healthyBusy[2]);
+  pool.stages.stage1.enqueue(row(10));
+  const fallback = pool.take();
+  assert.equal(fallback.item.presetId, "slow", "池中无替代预设时冷却自动失效");
+  finish(pool, fallback, "success");
+  assert.equal(pool.snapshot().presets.find((item) => item.presetId === "slow").consecutiveTimeouts, 0);
+});
+
+test("自适应超时与在途看门狗：同行快基线触发中止、冷启动轮换与二次放宽、自身基线及熔断隔离", (t) => {
+  // 1. 循环模式：T=0 时无快样本，看门狗在快同行完成并建立 2 个样本后按 peer_baseline 中止在途慢请求
+  const clock = fixture(t, [preset("slow"), preset("fast")], { mode: "loop" });
+  const { pool } = clock;
+  pool.stages.stage1.enqueue([row(1), row(2), row(3)]);
+  const s1 = pool.take();
+  const f1 = pool.take();
+  assert.equal(s1.item.presetId, "slow");
+  assert.equal(f1.item.presetId, "fast");
+  let abortedMeta = null;
+  pool.attachCall(s1.request, { startedAt: 10000, abort: (meta) => { abortedMeta = meta; } });
+  clock.advance(2000);
+  finish(pool, f1);
+  pool.stages.stage1.enqueue(row(4));
+  const f2 = pool.take();
+  clock.advance(2000);
+  finish(pool, f2);
+  assert.equal(abortedMeta, null, "尚未达到 peer_baseline 下限 45s，不提前误杀");
+  clock.advance(41000);
+  assert.ok(abortedMeta, "达到动态超时上限 45s 后看门狗应触发中止");
+  assert.equal(abortedMeta.reason, "peer_baseline");
+  assert.equal(abortedMeta.presetId, "slow");
+  pool.detachCall(s1.request);
+  finish(pool, s1, "failure", Object.assign(new Error("timeout"), {
+    code: "REQUEST_TIMEOUT", adaptiveTimeout: true, adaptiveReason: "peer_baseline",
+  }));
+
+  // 前 4 次主动切换超时不喂入永久错误率熔断，第 5 次仍无成功则进入失败窗口
+  pool.stages.stage1.enqueue(row(5));
+  const fastBusy = pool.take();
+  assert.equal(fastBusy.item.presetId, "fast");
+  for (let streak = 2; streak <= 5; streak += 1) {
+    clock.advance(200000);
+    pool.stages.stage1.enqueue(row(10 + streak));
+    const retrySlow = pool.take();
+    assert.equal(retrySlow.item.presetId, "slow");
+    finish(pool, retrySlow, "failure", Object.assign(new Error("timeout"), {
+      code: "REQUEST_TIMEOUT", adaptiveTimeout: true, adaptiveReason: "peer_baseline",
+    }));
+  }
+  assert.equal(pool.snapshot().presets.find((item) => item.presetId === "slow").consecutiveTimeouts, 5);
+  finish(pool, fastBusy);
+
+  // 2. 冷启动单行尾单：90s 切给第 2 个空闲预设，第 2 个预设放宽至 300s 不误杀
+  const coldClock = fixture(t, [preset("p1"), preset("p2")], { mode: "loop" });
+  coldClock.pool.stages.stage3.enqueue(stageItem(1344));
+  const c1 = coldClock.pool.take();
+  assert.equal(c1.item.presetId, "p1");
+  let coldAbort = null;
+  coldClock.pool.attachCall(c1.request, { startedAt: 10000, abort: (meta) => { coldAbort = meta; } });
+  coldClock.advance(TIMEOUT_SCHEDULING_POLICY.coldStartFailoverMs);
+  assert.ok(coldAbort);
+  assert.equal(coldAbort.reason, "cold_start_failover");
+  coldClock.pool.detachCall(c1.request);
+  finish(coldClock.pool, c1, "failure", Object.assign(new Error("timeout"), {
+    code: "REQUEST_TIMEOUT", adaptiveTimeout: true, adaptiveReason: "cold_start_failover",
+  }));
+  coldClock.pool.stages.stage3.enqueue(stageItem(1344));
+  const c2 = coldClock.pool.take();
+  assert.equal(c2.item.presetId, "p2");
+  assert.equal(coldClock.pool.computeTimeout(c2.request).reason, "default");
+  assert.equal(coldClock.pool.computeTimeout(c2.request).timeoutMs, TIMEOUT_SCHEDULING_POLICY.maxTimeoutMs);
+
+  // 3. 常规模式与单预设自身基线：常规模式不启用冷启动切换；单预设 < 8 成功保持 300s，>= 8 成功按 5x 保底 90s
+  const normalClock = fixture(t, [preset("single"), preset("other")], { mode: "normal" });
+  normalClock.pool.stages.stage1.enqueue(row(1));
+  const n1 = normalClock.pool.take();
+  assert.equal(normalClock.pool.computeTimeout(n1.request).reason, "default");
+
+  const soloClock = fixture(t, [preset("solo")], { mode: "loop" });
+  for (let i = 1; i <= 7; i += 1) {
+    soloClock.pool.stages.stage1.enqueue(row(i));
+    const req = soloClock.pool.take();
+    assert.equal(soloClock.pool.computeTimeout(req.request).reason, "default");
+    soloClock.advance(20000);
+    finish(soloClock.pool, req);
+  }
+  soloClock.pool.stages.stage1.enqueue(row(8));
+  const req8 = soloClock.pool.take();
+  assert.equal(soloClock.pool.computeTimeout(req8.request).reason, "default");
+  soloClock.advance(20000);
+  finish(soloClock.pool, req8);
+  soloClock.pool.stages.stage1.enqueue(row(9));
+  const req9 = soloClock.pool.take();
+  const selfBudget = soloClock.pool.computeTimeout(req9.request);
+  assert.equal(selfBudget.reason, "self_baseline");
+  assert.equal(selfBudget.timeoutMs, 100000);
+
+  // 4. cancelWakeups / dispose 清空看门狗
+  const scaled = resolveTimeoutPolicy({}, 0.01);
+  assert.equal(scaled.maxTimeoutMs, 3000);
+  const disposeClock = fixture(t, [preset("d1"), preset("d2")], { mode: "loop" });
+  disposeClock.pool.stages.stage1.enqueue(row(1));
+  const dr = disposeClock.pool.take();
+  disposeClock.pool.attachCall(dr.request, { startedAt: 10000, abort: () => {} });
+  assert.ok(disposeClock.scheduled.size > 0);
+  disposeClock.pool.cancelWakeups();
+  assert.equal(disposeClock.scheduled.size, 0);
 });

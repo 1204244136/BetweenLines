@@ -116,7 +116,7 @@ const {
 } = require("./scheduler-profile");
 const { normalizePresetPool } = require("./preset-pool");
 const { createStageDispatch, MAX_ROW_RETRIES: maxRowRetries } = require("./stage-dispatch");
-const { createPoolDispatch } = require("./pool-dispatch");
+const { createPoolDispatch, TIMEOUT_SCHEDULING_POLICY } = require("./pool-dispatch");
 const { prepareStageInputs, isStage2Candidate, isStage3DisputeRow, textForKey } = require("./stage-inputs");
 const {
   globalFeedbackCollector,
@@ -1590,8 +1590,10 @@ async function runQueue(queue, allRows, config, labels, stageItems = {}) {
     stage2: { label: "文学复审", presets: stageConfig.stylistPresets, fallbackConfig: stageConfig.stylistConfig, fallbackConcurrency: stageConfig.concurrency },
     stage3: { label: "终审仲裁", presets: stageConfig.arbiterPresets, fallbackConfig: stageConfig.arbiterConfig, fallbackConcurrency: 2 },
   });
+  const timeoutScale = Number(process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE) || 1;
   const poolDispatcher = config.poolEnabled ? createPoolDispatch({
-    presets: config.presetPool, priorityEnabled: config.poolPriorityEnabled, policy, wake: () => dispatchWake?.(),
+    presets: config.presetPool, priorityEnabled: config.poolPriorityEnabled, mode: config.poolMode,
+    policy, timeoutScale, wake: () => dispatchWake?.(),
   }) : null;
   const retryItems = { stage1: new Map(), stage2: new Map(), stage3: new Map() };
   // 启动时核对已有待办，随后只核对刚释放的行，不等慢请求收尾，也不反复扫描全页。
@@ -1775,8 +1777,12 @@ async function runQueue(queue, allRows, config, labels, stageItems = {}) {
       if (!poolDispatcher || isStageStopped(stageKey)) return;
       const index = Number(item.row?.index ?? item.index);
       const retries = retryItems[stageKey].get(index)?.retries || 0;
-      retryItems[stageKey].set(index, { item, error, retries,
-        retryAt: Date.now() + Math.min(30000, 1000 * (retries + 1)) });
+      const isTimeout = classifyAiError(error) === "timeout";
+      const fastDelayMs = Math.max(10, Math.round(TIMEOUT_SCHEDULING_POLICY.fastTimeoutRetryDelayMs * Math.min(1, timeoutScale)));
+      const delayMs = config.poolMode === "loop" && isTimeout && poolDispatcher.hasFreshAlternative(stageKey, item, item.presetId)
+        ? fastDelayMs
+        : Math.min(30000, 1000 * (retries + 1));
+      retryItems[stageKey].set(index, { item, error, retries, retryAt: Date.now() + delayMs });
       retryVersion += 1;
     }
 
@@ -1924,6 +1930,14 @@ async function runQueue(queue, allRows, config, labels, stageItems = {}) {
             ? `${unresolved} 行异常尚未解决${config.poolMode === "loop" ? "，可用预设均已拒答、停用或达到本轮重试上限" : "，可切换循环模式继续处理"}。`
             : remaining.map(([stage, indexes]) => `${STAGE_OUTCOME_LABELS[stage]}有 ${indexes.length} 行待办${config.poolStages.includes(stage) ? "，当前没有可行预设" : "，但池内未启用该阶段"}`).join("；");
         }
+        if (poolDispatcher) {
+          const latencySummary = poolDispatcher.snapshot().presets
+            .filter((preset) => preset.latencySamples > 0)
+            .map((preset) => `${preset.name} 均耗 ${(preset.averageLatencyMs / 1000).toFixed(1)} 秒（${preset.latencySamples} 次，超时 ${preset.profile?.timeouts || 0} 次）`);
+          if (latencySummary.length) {
+            pushLog(`[预设池] 通道耗时统计：${latencySummary.join("｜")}`);
+          }
+        }
         settled = true;
         if (cycleTimer) clearTimeout(cycleTimer);
         for (const dispatcher of Object.values(dispatchers)) dispatcher.dispose();
@@ -2025,8 +2039,12 @@ async function runQueue(queue, allRows, config, labels, stageItems = {}) {
           const next = poolDispatcher.take({ isStageEnabled: (stage) => activeStages.has(stage) && !status.stageControls[stage].stopRequested });
           if (!next) break;
           syncStagePipelineQueues();
-          requestStageContext.run({ stage: next.stageKey, sessionId: stageSessionIds[next.stageKey] },
-            () => execute[next.stageKey](next.item, next.request));
+          requestStageContext.run({
+            stage: next.stageKey,
+            sessionId: stageSessionIds[next.stageKey],
+            poolRequest: next.request,
+            poolDispatcher,
+          }, () => execute[next.stageKey](next.item, next.request));
         }
         syncStagePipelineQueues();
         checkDone();
@@ -4083,9 +4101,24 @@ function buildChatCompletionBody(messages, config = {}, modelMeta = null) {
   return buildSharedChatCompletionBody(messages, config, modelMeta, { effortNormalizer: normalizeReasoningEffort });
 }
 
+function formatAdaptiveTimeoutMessage(meta) {
+  const limitSeconds = Math.ceil((meta.timeoutMs || 0) / 1000);
+  const elapsedSeconds = Math.round((meta.elapsedMs || 0) / 1000);
+  if (meta.reason === "cold_start_failover") {
+    return `本地超时切换（${limitSeconds} 秒；预设 ${meta.presetName} 已等待 ${elapsedSeconds} 秒，已切回池内其他空闲预设）`;
+  }
+  if (meta.reason === "self_baseline") {
+    return `本地自适应超时（${limitSeconds} 秒；预设 ${meta.presetName} 已等待 ${elapsedSeconds} 秒，显著超过自身近期耗时）`;
+  }
+  return `本地自适应超时（${limitSeconds} 秒；预设 ${meta.presetName} 已等待 ${elapsedSeconds} 秒，超过当前快预设 ${meta.referencePresetName} 参考基线）`;
+}
+
 async function fetchJson(url, options, fetchOptions = {}) {
   const track = fetchOptions.track !== false;
-  const stage = requestStageContext.getStore()?.stage;
+  const store = requestStageContext.getStore();
+  const stage = store?.stage;
+  const poolDispatcher = track ? store?.poolDispatcher : null;
+  const poolRequest = track ? store?.poolRequest : null;
   const abortIfStopped = () => {
     if (track && stage && isStageStopped(stage)) {
       throw Object.assign(new Error("审核阶段已终止。"), { code: "ABORTED" });
@@ -4097,14 +4130,53 @@ async function fetchJson(url, options, fetchOptions = {}) {
     controllers.add(controller);
     if (stage) stageControllers[stage].add(controller);
   }
+  const baseTimeoutMs = fetchOptions.timeoutMs || 90000;
+  const initialBudget = poolDispatcher && poolRequest ? poolDispatcher.computeTimeout(poolRequest) : null;
+  const effectiveTimeoutMs = initialBudget ? Math.min(baseTimeoutMs, initialBudget.timeoutMs || baseTimeoutMs) : baseTimeoutMs;
+  let adaptiveAbortMeta = null;
+  if (poolDispatcher && poolRequest) {
+    poolDispatcher.attachCall(poolRequest, {
+      startedAt: Date.now(),
+      abort: (meta) => {
+        adaptiveAbortMeta = meta;
+        controller.abort();
+      },
+    });
+  }
   try {
     const result = await sharedFetchJson(url, options, {
-      timeoutMs: fetchOptions.timeoutMs || 90000,
+      timeoutMs: effectiveTimeoutMs,
       signal: controller.signal,
     });
     abortIfStopped();
     return result;
+  } catch (error) {
+    abortIfStopped();
+    if (adaptiveAbortMeta) {
+      const message = formatAdaptiveTimeoutMessage(adaptiveAbortMeta);
+      const timeoutError = new Error(message);
+      timeoutError.code = "REQUEST_TIMEOUT";
+      timeoutError.timeoutPhase = "waiting_response";
+      timeoutError.timeoutMs = adaptiveAbortMeta.timeoutMs;
+      timeoutError.elapsedMs = adaptiveAbortMeta.elapsedMs;
+      timeoutError.receivedHeaders = false;
+      timeoutError.httpStatus = null;
+      timeoutError.adaptiveTimeout = true;
+      timeoutError.adaptiveReason = adaptiveAbortMeta.reason;
+      timeoutError.cause = error;
+      pushLog(`[超时调度] 第 ${adaptiveAbortMeta.rowIndex} 行（${STAGE_OUTCOME_LABELS[adaptiveAbortMeta.stageKey] || adaptiveAbortMeta.stageKey}）：${message}`);
+      throw timeoutError;
+    }
+    if (error?.code === "REQUEST_TIMEOUT" && initialBudget && initialBudget.reason !== "default") {
+      error.adaptiveTimeout = true;
+      error.adaptiveReason = initialBudget.reason;
+      pushLog(`[超时调度] 预设请求触发收紧超时（${initialBudget.reason}）：${error.message}`);
+    }
+    throw error;
   } finally {
+    if (poolDispatcher && poolRequest) {
+      poolDispatcher.detachCall(poolRequest);
+    }
     if (track) {
       controllers.delete(controller);
       if (stage) stageControllers[stage].delete(controller);

@@ -359,3 +359,94 @@ test("共享池：数值结构冲突保留确定性预筛结果，循环与续�
   await until(() => !clientStatus().running);
   assert.equal(scenario.calls.length, 0);
 });
+
+test("循环池：快预设建立基线后，看门狗自动中止慢预设并改派快预设完成三阶段", async (t) => {
+  const previousScale = process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+  process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = "0.002";
+  t.after(() => {
+    if (previousScale === undefined) delete process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+    else process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = previousScale;
+  });
+  let releaseSlow;
+  const slowGate = new Promise((resolve) => { releaseSlow = resolve; });
+  const scenario = await fixture(t, {
+    rowsCount: 3, mode: "loop", presets: ["slow", "fast"],
+    respond: async (call) => {
+      if (call.input.model === "slow") await slowGate;
+      if (call.stage === "stage1") return { content: { semanticSame: true, needsEdit: false, decision: "keep", summary: "含义一致", score: 100 } };
+    },
+  });
+  try {
+    await startProofread(scenario.config);
+    await until(() => !clientStatus().running);
+    const done = clientStatus();
+    assert.equal(done.poolState, "completed");
+    assert.equal(done.stageMetrics.stage1Errors, 0);
+    assert.equal(done.stageMetrics.stage2Errors, 0);
+    assert.equal(done.stageMetrics.stage3Errors, 0);
+    assert.equal(done.poolRuntime.unresolved, 0);
+    assert.equal(done.results.length, 3);
+    assert.ok(done.logs.some((line) => line.includes("[超时调度]")), `缺少超时调度日志: ${done.logs.join(" | ")}`);
+    assert.ok(done.logs.some((line) => line.includes("[预设池] 通道耗时统计：")), "缺少通道耗时统计日志");
+  } finally {
+    releaseSlow();
+  }
+});
+
+test("循环池：冷启动单行尾单超时自动切给空闲预设，全慢场景二次放宽稳妥完成", async (t) => {
+  const previousScale = process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+  process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = "0.002";
+  t.after(() => {
+    if (previousScale === undefined) delete process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+    else process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = previousScale;
+  });
+  let releaseHang;
+  const hangGate = new Promise((resolve) => { releaseHang = resolve; });
+  const scenario = await fixture(t, {
+    rowsCount: 1, mode: "loop", presets: ["hang", "backup"],
+    respond: async (call) => {
+      if (call.input.model === "hang") await hangGate;
+      else await new Promise((resolve) => setTimeout(resolve, 260));
+    },
+  });
+  const pendingNote = "[AI校对]\n语义是否相同：不同\n是否需要修改：待终审\nGatekeeper初审：修改措辞\n初审改案：初审改案。\nStylist复审[提交仲裁]：存在分歧\n复审改案：复审改案。";
+  try {
+    await startProofread({ ...scenario.config, rowNotes: { 1: pendingNote } });
+    await until(() => !clientStatus().running);
+    const done = clientStatus();
+    assert.equal(done.poolState, "completed");
+    assert.equal(done.stageMetrics.stage3Settled, 1);
+    assert.deepEqual(scenario.calls.map((call) => call.input.model), ["hang", "backup"]);
+    assert.ok(done.logs.some((line) => line.includes("本地超时切换")));
+  } finally {
+    releaseHang();
+  }
+});
+
+test("循环池：看门狗等待期间用户停止仍按 ABORTED 收尾且不再重派", async (t) => {
+  const previousScale = process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+  process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = "0.002";
+  t.after(() => {
+    if (previousScale === undefined) delete process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+    else process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = previousScale;
+  });
+  let releaseHang;
+  const hangGate = new Promise((resolve) => { releaseHang = resolve; });
+  const scenario = await fixture(t, {
+    rowsCount: 1, mode: "loop", presets: ["hang", "idle"],
+    respond: async () => { await hangGate; },
+  });
+  try {
+    await startProofread(scenario.config);
+    await until(() => scenario.calls.length === 1);
+    stopProofread();
+    await until(() => !clientStatus().running);
+    const done = clientStatus();
+    assert.equal(done.stopRequested, true);
+    assert.equal(done.poolState, "stopped");
+    assert.equal(scenario.calls.length, 1);
+    assert.doesNotMatch(done.logs.join("\n"), /\[超时调度\]/);
+  } finally {
+    releaseHang();
+  }
+});
