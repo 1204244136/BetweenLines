@@ -10,6 +10,7 @@ const MAX_ROW_RETRIES = 3;
 // 每个阶段独占待办、通道与请求句柄。反馈和 finally 收尾分开，保持领域处理的时序。
 function createStageDispatch({
   stageKey, label, presets, fallbackConfig, fallbackConcurrency = 3,
+  initialConcurrencyOverride = null, slowStartThresholdOverride = null,
   policy = CONCURRENCY_POLICY, now = Date.now, timers = { setTimeout, clearTimeout }, wake = () => {},
   retryKeyOf = (item) => item.row?.index ?? item.index,
 } = {}) {
@@ -27,7 +28,10 @@ function createStageDispatch({
 
   const pool = createPresetPool(presets, fallbackConfig, {
     createChannel(preset, index, total) {
-      const channel = createStageController({ stageKey, label, config: preset, fallbackConcurrency, now });
+      const channel = createStageController({
+        stageKey, label, config: preset, fallbackConcurrency,
+        initialConcurrencyOverride, slowStartThresholdOverride, now,
+      });
       channel.presetId = String(preset.presetId || "");
       channel.presetLabel = total > 1 ? String(preset.name || preset.presetId || `预设 ${index + 1}`) : "";
       const generation = {
@@ -128,6 +132,7 @@ function createStageDispatch({
   }
 
   function noteSuccess(generation, events, stopped) {
+    if (generation.trip) return;
     recordOutcome(generation, "success", events, stopped);
     const channel = generation.channel;
     const wasPaused = channel.rampPaused;
@@ -143,9 +148,10 @@ function createStageDispatch({
   }
 
   function noteFailure(generation, request, error, events, stopped) {
+    if (generation.trip) return;
     const kind = classifyAiError(error);
     if (overloadKinds.has(kind)) {
-      const step = stepDownOnOverload(generation.channel, { now: now(), startedAt: request.startedAt, minConcurrency: 1, policy });
+      const step = stepDownOnOverload(generation.channel, { now: now(), startedAt: request.startedAt, minConcurrency: 1, policy, kind });
       if (step) {
         events.push({ type: "concurrency", direction: "down" });
         events.push({ type: "log", message: `[并发调度] ${tag(generation.channel)}第 ${request.rowIndex} 行遭遇${AI_ERROR_KIND_LABELS[kind]}，并发从 ${step.from} 下调至 ${step.to}，先缓解上游压力。` });
@@ -156,6 +162,16 @@ function createStageDispatch({
 
   function noteRateLimit(generation, request, error, reason, events, stopped) {
     const channel = generation.channel;
+    if (generation.trip) {
+      const retries = (channel.rowRetryCounts.get(request.retryKey) || 0) + 1;
+      channel.rowRetryCounts.set(request.retryKey, retries);
+      if (shouldRetryRow(retries, maxRetries, stopped)) {
+        pending.unshift(request.item);
+        pendingDirty = true;
+        return true;
+      }
+      return false;
+    }
     events.push({ type: "limit" });
     channel.consecutiveLimits += 1;
     const step = stepDownOnLimit(channel, { now: now(), startedAt: request.startedAt, minConcurrency: 1, policy });
@@ -296,6 +312,7 @@ function createStageDispatch({
           quota: generation.trip ? 0 : item.quota,
           breakerState,
           breakerTripped: Boolean(generation.trip),
+          breakerTripKind: generation.trip?.kind || "",
           waitReason: waiting ? (breakerState === "open" ? "cooldown" : "rate_limit") : "",
           retryAt: waiting ? generation.channel.backoffUntil : 0,
         };

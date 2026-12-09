@@ -450,3 +450,126 @@ test("循环池：看门狗等待期间用户停止仍按 ABORTED 收尾且不�
     releaseHang();
   }
 });
+
+test("循环池：非致命错误率熔断预设在冷却探测成功后自动复活，并接手原先拒答滞留的行完成三阶段", async (t) => {
+  const previousScale = process.env.TRANSCOMPARATOR_BREAKER_TIME_SCALE;
+  process.env.TRANSCOMPARATOR_BREAKER_TIME_SCALE = "0.001";
+  t.after(() => {
+    if (previousScale === undefined) delete process.env.TRANSCOMPARATOR_BREAKER_TIME_SCALE;
+    else process.env.TRANSCOMPARATOR_BREAKER_TIME_SCALE = previousScale;
+  });
+
+  let flakyBroken = true;
+  let flakyCalls = 0;
+  let refuserGate = null;
+  let releaseRefuser = () => {};
+  refuserGate = new Promise((resolve) => { releaseRefuser = resolve; });
+  const scenario = await fixture(t, {
+    rowsCount: 12, mode: "loop", presets: ["flaky", "refuser"],
+    respond: async (call) => {
+      if (call.input.model === "flaky") {
+        flakyCalls += 1;
+        if (flakyCalls >= 10 && flakyBroken) {
+          flakyBroken = false;
+          releaseRefuser();
+          return { status: 500, error: "temporary outage" };
+        }
+        if (flakyBroken) return { status: 500, error: "temporary outage" };
+      }
+      if (call.input.model === "refuser") {
+        // 先让 refuser 慢一点释放，确保 flaky 迅速积累满 10 次失败进入冷却恢复
+        if (flakyBroken) await refuserGate;
+        if (/第 12 行/.test(call.user)) {
+          return { status: 400, error: "content_filter: sensitive content" };
+        }
+      }
+      if (call.stage === "stage1") {
+        return { content: { semanticSame: true, needsEdit: false, decision: "keep", summary: "含义一致", score: 100 } };
+      }
+    },
+  });
+  try {
+    await startProofread(scenario.config);
+    await until(() => !clientStatus().running, "等待循环池含冷却恢复完成");
+    const done = clientStatus();
+    assert.equal(done.poolState, "completed");
+    assert.equal(done.stageMetrics.stage1Total, 12);
+    assert.equal(done.stageMetrics.stage1Errors, 0);
+    assert.ok(done.logs.some((line) => line.includes("[熔断恢复]") && line.includes("探测成功")));
+    assert.ok(flakyCalls >= 11, "flaky 熔断后应通过探测恢复再次参与处理");
+  } finally {
+    releaseRefuser();
+  }
+});
+
+test("循环池：单预设连续失败且多档冷却探测均失败后干净终止并标记阻塞", async (t) => {
+  const previousTimeoutScale = process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+  const previousBreakerScale = process.env.TRANSCOMPARATOR_BREAKER_TIME_SCALE;
+  process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = "0.001";
+  process.env.TRANSCOMPARATOR_BREAKER_TIME_SCALE = "0.001";
+  t.after(() => {
+    if (previousTimeoutScale === undefined) delete process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+    else process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = previousTimeoutScale;
+    if (previousBreakerScale === undefined) delete process.env.TRANSCOMPARATOR_BREAKER_TIME_SCALE;
+    else process.env.TRANSCOMPARATOR_BREAKER_TIME_SCALE = previousBreakerScale;
+  });
+
+  const scenario = await fixture(t, {
+    rowsCount: 12, mode: "loop", presets: ["zombie"],
+    respond: async () => ({ status: 500, error: "upstream outage" }),
+  });
+  await startProofread(scenario.config);
+  await until(() => !clientStatus().running, "等待单预设耗尽恢复冷却并阻塞终止");
+  const done = clientStatus();
+  assert.equal(done.poolState, "blocked");
+  assert.equal(done.poolPresets[0].breakerTripped, true);
+  assert.ok(done.logs.some((line) => line.includes("连续 4 档冷却探测均未恢复")));
+});
+
+test("运行中通过 resetPresetIds 手动恢复已停用预设，立即接手阻塞行完成任务", async (t) => {
+  let releaseBlocker;
+  const blockerGate = new Promise((resolve) => { releaseBlocker = resolve; });
+  let recoverableOk = false;
+  const scenario = await fixture(t, {
+    rowsCount: 3, mode: "loop", presets: ["recoverable", "keeper"],
+    respond: async (call) => {
+      if (call.input.model === "recoverable" && !recoverableOk) {
+        return { status: 401, error: "invalid api key" };
+      }
+      if (call.input.model === "keeper") {
+        // 第 3 行挂起保持池运行，同时前两行拒答，等待人工热恢复 recoverable 后再放行第 3 行
+        if (/第 3 行/.test(call.user)) {
+          await blockerGate;
+          return { content: { semanticSame: true, needsEdit: false, decision: "keep", summary: "含义一致", score: 100 } };
+        }
+        return { status: 400, error: "content_filter: sensitive content" };
+      }
+      if (call.stage === "stage1") {
+        return { content: { semanticSame: true, needsEdit: false, decision: "keep", summary: "含义一致", score: 100 } };
+      }
+    },
+  });
+  try {
+    await startProofread(scenario.config);
+    await until(() => clientStatus().poolPresets.find((preset) => preset.presetId === "recoverable")?.breakerTripped === true);
+    recoverableOk = true;
+    const before = clientStatus();
+    const res = updateStagePresets({
+      stage: "all",
+      presets: scenario.config.presetPool,
+      projectKey: before.projectKey,
+      rowsSignature: before.rowsSignature,
+      runId: before.runId,
+      resetPresetIds: ["recoverable"],
+    });
+    assert.deepEqual(res.reset, ["recoverable"]);
+    releaseBlocker();
+    await until(() => !clientStatus().running);
+    const done = clientStatus();
+    assert.equal(done.poolState, "completed");
+    assert.equal(done.stageMetrics.stage1Total, 3);
+    assert.ok(done.logs.some((line) => line.includes("已手动恢复 1 个已停用预设")));
+  } finally {
+    releaseBlocker();
+  }
+});

@@ -165,6 +165,9 @@ function describeTrip(trip, stageLabel) {
   if (trip.kind === "limit-saturation") {
     return `AI 上游持续限流熔断（${stageLabel}）：已按 ${trip.cycles} 档冷却重试（累计等待约 ${formatDuration(trip.waitedMs)}）仍被限流，任务已自动终止。已完成的行会保留，稍后可用「继续剩下的」接着跑，或调低并发上限。`;
   }
+  if (trip.kind === "timeout-streak") {
+    return `AI 请求连续超时熔断（${stageLabel}）：已连续 ${trip.consecutiveTimeouts || 0} 次请求超时且期间无一成功。`;
+  }
   return `AI 请求错误率熔断（${stageLabel}）：最近 ${trip.sampleCount} 次处理中有 ${trip.errorCount} 次失败（${Math.round(trip.errorRate * 100)}%，阈值 ${Math.round(trip.threshold * 100)}%），任务已自动终止。`;
 }
 

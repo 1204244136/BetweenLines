@@ -649,3 +649,164 @@ test("自适应超时与在途看门狗：同行快基线触发中止、冷启�
   disposeClock.pool.cancelWakeups();
   assert.equal(disposeClock.scheduled.size, 0);
 });
+
+test("循环模式错误率熔断进入冷却阶梯后单发探测复活，旧在途迟到不污染新通道", (t) => {
+  const clock = fixture(t, [preset("unstable", { concurrency: 6 }), preset("healthy", { concurrency: 2 })], {
+    mode: "loop", recoveryScale: 0.001,
+  });
+  const { pool } = clock;
+  const rows = Array.from({ length: 16 }, (_, index) => row(index + 1));
+  pool.stages.stage1.enqueue(rows);
+
+  // 取满 3 个 unstable 与 2 个 healthy（healthy 占满后后续补取全部走 unstable）。
+  const takenUnstable = [];
+  const takenHealthy = [];
+  for (let i = 0; i < 5; i += 1) {
+    const req = pool.take();
+    assert.ok(req);
+    if (req.item.presetId === "unstable") takenUnstable.push(req);
+    else takenHealthy.push(req);
+  }
+  assert.equal(takenUnstable.length, 3);
+  assert.equal(takenHealthy.length, 2);
+  const lateFromOldGen = takenUnstable.pop();
+
+  let coolingLog = null;
+  for (let i = 0; i < 10; i += 1) {
+    const target = i < takenUnstable.length ? takenUnstable[i] : (() => {
+      const next = pool.take();
+      assert.equal(next.item.presetId, "unstable");
+      return next;
+    })();
+    const fb = finish(pool, target, "failure", { httpStatus: 500, message: "upstream 500" });
+    const log = fb.events.find((event) => event.type === "log" && /\[熔断恢复\]/.test(event.message));
+    if (log) coolingLog = log.message;
+  }
+  assert.ok(coolingLog, "循环模式下非致命错误率熔断应进入恢复冷却日志而非永久停用");
+
+  let snap = pool.snapshot();
+  const coolingPreset = snap.presets.find((item) => item.presetId === "unstable");
+  assert.equal(coolingPreset.breakerTripped, false, "冷却恢复中的预设不得标记为永久停用");
+  assert.equal(coolingPreset.breakerState, "open");
+  assert.equal(coolingPreset.waitReason, "cooldown");
+  assert.equal(coolingPreset.quota, 0);
+  assert.equal(coolingPreset.recoveryCycle, 1);
+  assert.equal(coolingPreset.inFlight, 1, "旧代次尚未 release 的在途请求仍应如实显示");
+
+  // 推进第一档冷却后应进入 half-open 并只放行 1 个探测请求（此时 healthy 仍占满 2/2）
+  clock.advance(Math.max(1, Math.round(TIMEOUT_SCHEDULING_POLICY.recoveryCooldownsMs[0] * 0.001)));
+  snap = pool.snapshot();
+  assert.equal(snap.presets.find((item) => item.presetId === "unstable").breakerState, "half-open");
+  assert.equal(snap.presets.find((item) => item.presetId === "unstable").quota, 1);
+
+  const probe = pool.take();
+  assert.equal(probe.item.presetId, "unstable");
+  assert.equal(pool.take(), null, "半开探测期间严格单发，不能发第二个请求");
+  for (const h of takenHealthy) finish(pool, h);
+
+  // 旧代次迟到失败在探测途中回来，不得污染或打断探测中的新代次通道
+  const staleFb = finish(pool, lateFromOldGen, "failure", { httpStatus: 500, message: "stale failure" });
+  assert.equal(staleFb.events.some((event) => event.type === "trip"), false);
+  assert.equal(pool.snapshot().presets.find((item) => item.presetId === "unstable").breakerState, "half-open");
+
+  // 探测成功复活，并发从 1 起步并清零当前代次 attempts
+  const okFb = finish(pool, probe, "success");
+  assert.ok(okFb.events.some((event) => event.type === "recovered" && event.presetId === "unstable"));
+  snap = pool.snapshot().presets.find((item) => item.presetId === "unstable");
+  assert.equal(snap.breakerState, "closed");
+  assert.equal(snap.breakerTripped, false);
+  assert.equal(snap.recoveryCycle, 0);
+});
+
+test("循环模式探测遇 429 推进下一档冷却、不卡死，耗尽全部档位后永久停用；常规模式直接停用", (t) => {
+  const loopClock = fixture(t, [preset("flaky")], { mode: "loop", recoveryScale: 0.001 });
+  const lp = loopClock.pool;
+  lp.stages.stage1.enqueue(Array.from({ length: 15 }, (_, index) => row(index + 1)));
+  for (let i = 0; i < 10; i += 1) {
+    finish(lp, lp.take(), "failure", { httpStatus: 500, message: "500" });
+  }
+  const ladder = TIMEOUT_SCHEDULING_POLICY.recoveryCooldownsMs.map((ms) => Math.max(1, Math.round(ms * 0.001)));
+  // 第 1 档探测遇 429
+  loopClock.advance(ladder[0]);
+  const probeLimit = lp.take();
+  assert.ok(probeLimit);
+  const limitFb = finish(lp, probeLimit, "rate-limit", rateLimit);
+  assert.equal(limitFb.retry, true, "探测遇 429 应放回队列并进入下一档冷却");
+  assert.equal(lp.snapshot().presets[0].recoveryCycle, 2);
+
+  // 后续第 2/3/4 档探测均失败，耗尽后永久停用
+  for (let cycle = 2; cycle <= ladder.length; cycle += 1) {
+    loopClock.advance(ladder[cycle - 1]);
+    const p = lp.take();
+    assert.ok(p, `第 ${cycle} 档冷却到期后应放出探测请求`);
+    const fb = finish(lp, p, "failure", { httpStatus: 500, message: "500" });
+    if (cycle < ladder.length) {
+      assert.equal(lp.snapshot().presets[0].breakerTripped, false);
+      assert.equal(lp.snapshot().presets[0].recoveryCycle, cycle + 1);
+    } else {
+      assert.ok(fb.events.some((event) => event.type === "trip"));
+      assert.equal(lp.snapshot().presets[0].breakerTripped, true);
+      assert.equal(lp.snapshot().presets[0].quota, 0);
+    }
+  }
+
+  // 常规模式仍直接永久停用
+  const normalClock = fixture(t, [preset("normal")], { mode: "normal" });
+  normalClock.pool.stages.stage1.enqueue(Array.from({ length: 12 }, (_, index) => row(index + 1)));
+  for (let i = 0; i < 10; i += 1) {
+    const fb = finish(normalClock.pool, normalClock.pool.take(), "failure", { httpStatus: 500, message: "500" });
+    if (i === 9) assert.ok(fb.events.some((event) => event.type === "trip"));
+  }
+  assert.equal(normalClock.pool.snapshot().presets[0].breakerTripped, true);
+});
+
+test("0 成功连续 6 次超时触发 timeout-streak 熔断，超时降额按整轮成功受控放宽，支持 resetPresetIds 热恢复", (t) => {
+  const clock = fixture(t, [preset("zombie", { concurrency: 4 }), preset("backup", { concurrency: 1 })], {
+    mode: "normal",
+  });
+  const { pool } = clock;
+  pool.stages.stage1.enqueue(Array.from({ length: 12 }, (_, index) => row(index + 1)));
+  // 占满 backup（1/1），让 zombie 连续承受 6 次超时触发 timeout-streak
+  const firstA = pool.take();
+  const firstB = pool.take();
+  const backupHold = firstA.item.presetId === "backup" ? firstA : firstB;
+  let zombieFirst = firstA.item.presetId === "zombie" ? firstA : firstB;
+  assert.equal(backupHold.item.presetId, "backup");
+  assert.equal(zombieFirst.item.presetId, "zombie");
+
+  for (let streak = 1; streak <= 6; streak += 1) {
+    const chosen = streak === 1 ? zombieFirst : (() => {
+      clock.advance(200000);
+      const next = pool.take();
+      assert.equal(next.item.presetId, "zombie");
+      return next;
+    })();
+    const fb = finish(pool, chosen, "failure", Object.assign(new Error("timeout"), {
+      code: "REQUEST_TIMEOUT", adaptiveTimeout: true, adaptiveReason: "peer_baseline",
+    }));
+    if (streak < 6) {
+      assert.equal(fb.events.some((event) => event.type === "trip"), false);
+    } else {
+      const trip = fb.events.find((event) => event.type === "trip");
+      assert.ok(trip);
+      assert.equal(trip.trip.kind, "timeout-streak");
+    }
+  }
+  finish(pool, backupHold);
+  assert.equal(pool.snapshot().presets.find((item) => item.presetId === "zombie").breakerTripped, true);
+  assert.equal(pool.snapshot().presets.find((item) => item.presetId === "zombie").breakerTripKind, "timeout-streak");
+
+  // 触发一次拒答验证热恢复后拒答记忆仍保留，但预设可立即重新接活
+  const rowRefused = row(99);
+  pool.stages.stage1.enqueue(rowRefused);
+  const rReq = pool.take();
+  assert.equal(rReq.item.presetId, "backup");
+  finish(pool, rReq, "not-limited", refusal);
+  const resetRes = pool.updatePresets([preset("zombie", { concurrency: 4 }), preset("backup", { concurrency: 1 })], {
+    resetPresetIds: ["zombie"],
+  });
+  assert.deepEqual(resetRes.reset, ["zombie"]);
+  assert.equal(pool.snapshot().presets[0].presetId, "zombie", "原地恢复须保持预设顺序");
+  assert.equal(pool.snapshot().presets[0].breakerTripped, false);
+  assert.equal(pool.snapshot().presets[0].quota, 3);
+});

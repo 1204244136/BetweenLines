@@ -459,3 +459,46 @@ test("按 rate-limit 反馈处理大量在途超限响应时只做退避降速�
   assert.equal(after.breakerBroken, false);
   assert.equal(after.concurrency, 1, "连续限流应下调到 1 并发而非错误率熔断");
 });
+
+test("已熔断通道的迟到成功不再上调并发或发日志，迟到限流仅回队且暴露 breakerTripKind", (t) => {
+  const { dispatcher, clock } = fixture(t, [preset("tripped", 10), preset("healthy", 1)]);
+  dispatcher.enqueue(Array.from({ length: 10 }, (_, index) => ({ index: index + 1 })));
+  // 取 3 个 tripped 和 1 个 healthy（占满 healthy）
+  const trippedReqs = [];
+  let healthyReq = null;
+  for (let i = 0; i < 4; i += 1) {
+    const req = dispatcher.take();
+    if (req.item.presetId === "tripped") trippedReqs.push(req);
+    else healthyReq = req;
+  }
+  assert.equal(trippedReqs.length, 3);
+  assert.ok(healthyReq);
+
+  const [t1, t2, t3] = trippedReqs;
+  const fatal = dispatcher.feedback(t1.request, { kind: "fatal", error: { httpStatus: 401, message: "unauthorized" } });
+  assert.equal(fatal.events[0].trip.kind, "fatal-request");
+  assert.equal(dispatcher.snapshot().presets.find((item) => item.presetId === "tripped").breakerTripKind, "fatal-request");
+  dispatcher.release(t1.request, { ok: false });
+
+  clock.advance(5000);
+  const lateSuccess = dispatcher.feedback(t2.request, { kind: "success" });
+  assert.deepEqual(lateSuccess.events, [], "已熔断通道的迟到成功不得发并发上调或恢复事件");
+  dispatcher.release(t2.request, { ok: true });
+
+  const lateLimit = dispatcher.feedback(t3.request, { kind: "rate-limit", error: rateError });
+  assert.equal(lateLimit.retry, true, "已熔断通道的迟到限流仅将行放回待派发队列");
+  assert.deepEqual(lateLimit.events, [], "不得修改已熔断通道的限流统计或并发");
+  dispatcher.release(t3.request, { ok: false });
+  assert.equal(dispatcher.snapshot().presets.find((item) => item.presetId === "tripped").waitReason, "");
+
+  // 另建场景验证已熔断通道的迟到失败不得触发降速或二次熔断
+  const f2 = fixture(t, [preset("t2", 10)]);
+  f2.dispatcher.enqueue([{ index: 1 }, { index: 2 }]);
+  const a = f2.dispatcher.take();
+  const b = f2.dispatcher.take();
+  f2.dispatcher.feedback(a.request, { kind: "fatal", error: { httpStatus: 401, message: "unauthorized" } });
+  f2.dispatcher.release(a.request, { ok: false });
+  const lateFailure = f2.dispatcher.feedback(b.request, { kind: "failure", error: { httpStatus: 500, message: "500" } });
+  assert.deepEqual(lateFailure.events, [], "已熔断通道的迟到失败不得触发降速或二次熔断");
+  f2.dispatcher.release(b.request, { ok: false });
+});

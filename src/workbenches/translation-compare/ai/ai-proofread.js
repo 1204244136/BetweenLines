@@ -1406,11 +1406,18 @@ function updateStagePresets(payload = {}) {
   const presets = status.poolEnabled ? cleanSharedPresetPool(payload.presets)
     : cleanStagePresetPool(payload.presets, null, {}, AI_CONCURRENCY_LIMITS.defaultConcurrency);
   assertStageConnections(presets, stage);
-  const result = activePresetPoolUpdater(stage, presets, { priorityEnabled: payload.poolPriorityEnabled });
+  const resetPresetIds = Array.isArray(payload.resetPresetIds)
+    ? [...new Set(payload.resetPresetIds.map((id) => String(id || "").trim()).filter(Boolean))]
+    : [];
+  const result = activePresetPoolUpdater(stage, presets, {
+    priorityEnabled: payload.poolPriorityEnabled,
+    resetPresetIds,
+  });
   return {
     stage,
     added: result.added,
     removed: result.removed,
+    reset: result.reset || [],
     fallback: result.fallback,
     rejected: Boolean(result.rejected),
     ai: clientStatus({ includeResults: false }),
@@ -1591,9 +1598,10 @@ async function runQueue(queue, allRows, config, labels, stageItems = {}) {
     stage3: { label: "终审仲裁", presets: stageConfig.arbiterPresets, fallbackConfig: stageConfig.arbiterConfig, fallbackConcurrency: 2 },
   });
   const timeoutScale = Number(process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE) || 1;
+  const recoveryScale = Number(process.env.TRANSCOMPARATOR_BREAKER_TIME_SCALE) || timeoutScale || 1;
   const poolDispatcher = config.poolEnabled ? createPoolDispatch({
     presets: config.presetPool, priorityEnabled: config.poolPriorityEnabled, mode: config.poolMode,
-    policy, timeoutScale, wake: () => dispatchWake?.(),
+    policy, timeoutScale, recoveryScale, wake: () => dispatchWake?.(),
   }) : null;
   const retryItems = { stage1: new Map(), stage2: new Map(), stage3: new Map() };
   // 启动时核对已有待办，随后只核对刚释放的行，不等慢请求收尾，也不反复扫描全页。
@@ -1722,7 +1730,11 @@ async function runQueue(queue, allRows, config, labels, stageItems = {}) {
       status.concurrencyMax = poolDispatcher.snapshot().concurrencyMax;
       syncStagePipelineQueues();
       currentQueueWakeup?.();
-      pushLog(`[预设池] 配置已更新，当前 ${incomingPresets.length} 个预设共享三个阶段的派发。`);
+      if (result.reset?.length) {
+        pushLog(`[预设池] 已手动恢复 ${result.reset.length} 个已停用预设，重新参与派发。`);
+      } else {
+        pushLog(`[预设池] 配置已更新，当前 ${incomingPresets.length} 个预设共享三个阶段的派发。`);
+      }
       return result;
     }
     if (!incomingPresets.length) {
@@ -1750,9 +1762,15 @@ async function runQueue(queue, allRows, config, labels, stageItems = {}) {
     });
     for (const event of result.events) {
       if (event.type === "log") pushLog(event.message);
-      else if (event.type === "trip") {
+      else if (event.type === "recovered") {
         if (poolDispatcher) {
-          status.breakerWarning = `${event.presetId} 已在预设池暂停：${error?.message || describeTrip(event.trip, event.presetId)}`;
+          retryVersion += 1;
+          refillPoolPending({ includeFailures: true });
+        }
+      } else if (event.type === "trip") {
+        if (poolDispatcher) {
+          const reason = error?.message || describeTrip(event.trip, event.presetId);
+          status.breakerWarning = `${event.presetId} 已在预设池暂停：${reason}`;
           pushLog(`[预设池] ${status.breakerWarning}，其他可用预设继续处理。`);
         } else if (event.trip.kind === "fatal-request") stopForFatalRequestError(error, stageKey, event.presetId);
         else stopForBreakerTrip(event.trip, stageKey, event.presetId);

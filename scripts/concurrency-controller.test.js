@@ -265,3 +265,26 @@ test("策略文案：如实描述起步并发与上限", () => {
   assert.match(describeConcurrencyPolicy(1), /并发上限 1，直接以上限起步/);
   assert.match(describeConcurrencyPolicy(20), /并发上限 20，从 3 起步/);
 });
+
+test("高并发超时按比例退让并收紧慢启动阈值，非超时与其他低并发保持 -1", () => {
+  const high = controller(256);
+  feed(high, 100); // 冲到较高并发（> 8）
+  assert.ok(high.currentConcurrency > 8);
+  const before = high.currentConcurrency;
+  const timeoutStep = stepDownOnOverload(high, { now: clock + 2_000, startedAt: clock + 1_000, kind: "timeout", policy });
+  assert.deepEqual(timeoutStep, { from: before, to: Math.floor(before * 0.7) });
+  assert.equal(high.slowStartThreshold, timeoutStep.to, "高并发超时降速同步收紧慢启动阈值");
+
+  // 同一高并发如果遇到非超时 server_error，仍保持温和 -1。
+  const serverStep = stepDownOnOverload(high, { now: clock + 5_000, startedAt: clock + 3_000, kind: "server_error", policy });
+  assert.deepEqual(serverStep, { from: timeoutStep.to, to: timeoutStep.to - 1 });
+
+  // 恢复用初始化覆盖：并发从 1 起步，慢启动阈值可独立收紧。
+  const resumed = createStageController({
+    stageKey: "stage1", label: "初审", config: { concurrency: 64 },
+    initialConcurrencyOverride: 1, slowStartThresholdOverride: 12, now: () => 0,
+  });
+  assert.equal(resumed.initialConcurrency, 1);
+  assert.equal(resumed.currentConcurrency, 1);
+  assert.equal(resumed.slowStartThreshold, 12);
+});

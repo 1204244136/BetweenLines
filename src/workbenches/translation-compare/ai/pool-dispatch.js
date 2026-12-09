@@ -28,6 +28,10 @@ const TIMEOUT_SCHEDULING_POLICY = Object.freeze({
   coldStartFailoverMs: 90000,
   timeoutCooldownsMs: Object.freeze([15000, 30000, 60000, 120000]),
   adaptiveBreakerStreak: 5,
+  consecutiveTimeoutTripStreak: 6,
+  recoveryCooldownsMs: Object.freeze([60000, 180000, 360000, 600000]),
+  limitRecoveryCooldownsMs: Object.freeze([600000, 600000]),
+  maxRowRecoveryAttempts: 6,
   tailGuardRatio: 0.85,
   fastTimeoutRetryDelayMs: 200,
   sameSpeedTolerance: 0.15,
@@ -37,8 +41,11 @@ function scaleDuration(ms, scale) {
   return Math.max(1, Math.round(ms * scale));
 }
 
-function resolveTimeoutPolicy(overrides = {}, scale = 1) {
+function resolveTimeoutPolicy(overrides = {}, scale = 1, recoveryScale = null) {
   const factor = Number.isFinite(Number(scale)) && Number(scale) > 0 ? Number(scale) : 1;
+  const recoveryFactor = Number.isFinite(Number(recoveryScale)) && Number(recoveryScale) > 0
+    ? Number(recoveryScale)
+    : factor;
   const base = TIMEOUT_SCHEDULING_POLICY;
   const scaleStageMap = (source) => Object.freeze(Object.fromEntries(
     Object.entries(source).map(([key, value]) => [key, scaleDuration(value, factor)]),
@@ -53,6 +60,8 @@ function resolveTimeoutPolicy(overrides = {}, scale = 1) {
     selfFloorMs: scaleDuration(base.selfFloorMs, factor),
     coldStartFailoverMs: scaleDuration(base.coldStartFailoverMs, factor),
     timeoutCooldownsMs: Object.freeze(base.timeoutCooldownsMs.map((ms) => scaleDuration(ms, factor))),
+    recoveryCooldownsMs: Object.freeze(base.recoveryCooldownsMs.map((ms) => scaleDuration(ms, recoveryFactor))),
+    limitRecoveryCooldownsMs: Object.freeze(base.limitRecoveryCooldownsMs.map((ms) => scaleDuration(ms, recoveryFactor))),
     fastTimeoutRetryDelayMs: scaleDuration(base.fastTimeoutRetryDelayMs, factor),
     ...overrides,
   };
@@ -62,6 +71,8 @@ function resolveTimeoutPolicy(overrides = {}, scale = 1) {
     peerLoopFloorMs: Object.freeze({ ...merged.peerLoopFloorMs, ...(overrides.peerLoopFloorMs || {}) }),
     peerLoopTightFloorMs: Object.freeze({ ...merged.peerLoopTightFloorMs, ...(overrides.peerLoopTightFloorMs || {}) }),
     timeoutCooldownsMs: Object.freeze([...(overrides.timeoutCooldownsMs || merged.timeoutCooldownsMs)]),
+    recoveryCooldownsMs: Object.freeze([...(overrides.recoveryCooldownsMs || merged.recoveryCooldownsMs)]),
+    limitRecoveryCooldownsMs: Object.freeze([...(overrides.limitRecoveryCooldownsMs || merged.limitRecoveryCooldownsMs)]),
   });
 }
 
@@ -77,10 +88,13 @@ function normalizePoolPreset(preset) {
 
 function createPoolDispatch({
   presets = [], priorityEnabled = false, mode = "normal", policy,
-  timeoutPolicy = {}, timeoutScale = 1,
+  timeoutPolicy = {}, timeoutScale = 1, recoveryScale = null,
   now = Date.now, timers = { setTimeout, clearTimeout }, wake = () => {},
 } = {}) {
-  const tp = resolveTimeoutPolicy(timeoutPolicy, timeoutScale);
+  const effectiveRecoveryScale = Number.isFinite(Number(recoveryScale)) && Number(recoveryScale) > 0
+    ? Number(recoveryScale)
+    : (Number(process.env.TRANSCOMPARATOR_BREAKER_TIME_SCALE) || timeoutScale || 1);
+  const tp = resolveTimeoutPolicy(timeoutPolicy, timeoutScale, effectiveRecoveryScale);
   const current = new Map();
   const owned = new Set();
   const pending = [];
@@ -107,23 +121,62 @@ function createPoolDispatch({
   };
   const statsOf = (generation) => generation.dispatch.snapshot({ includeIdleWait: true });
   const emptyLatency = () => ({ latencyTotalMs: 0, latencySamples: 0 });
+  const emptyRecovery = () => ({ state: "none", kind: "", cycle: 0, ladder: [], until: 0, probeInFlight: false });
   const latencyOutcomes = new Set(["success", "failure", "fatal", "not-limited", "rate-limit", "refusal"]);
   const average = (values) => (values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null);
   const clampTimeout = (value, floor, ceil) => Math.max(floor, Math.min(ceil, value));
   const attemptOf = (generation, entry) => {
     const key = keyOf(entry.stageKey, entry.item);
-    return { count: generation.attempts.get(key) || 0, refused: refusals.get(generation.preset.presetId)?.has(key) || false };
+    return {
+      count: generation.attempts.get(key) || 0,
+      total: generation.totalAttempts.get(key) || 0,
+      refused: refusals.get(generation.preset.presetId)?.has(key) || false,
+    };
   };
+  const isRecovering = (generation) => generation.recovery.state === "cooling" || generation.recovery.state === "probing";
+  const isPermanentlyTripped = (generation, state = statsOf(generation)) => (
+    Boolean(generation.permanentTrip) || (generation.recovery.state === "none" && state.breakerBroken)
+  );
+  const createChannelDispatch = (preset, initialConcurrencyOverride = null, slowStartThresholdOverride = null) => createStageDispatch({
+    stageKey: "pool", label: `预设池·${preset.name}`, presets: [preset], fallbackConfig: preset,
+    initialConcurrencyOverride, slowStartThresholdOverride,
+    policy, now, timers, wake, retryKeyOf: (entry) => keyOf(entry.stageKey, entry.item),
+  });
+  const activeInFlightCount = (generation) => {
+    let count = 0;
+    for (const record of requests.values()) {
+      if (record.generation === generation) count += 1;
+    }
+    return count;
+  };
+  const clearGenerationLatencies = (generation) => {
+    generation.recentLatencies = [];
+    generation.ewmaLatencyMs = null;
+    for (const stage of POOL_STAGES) {
+      generation.recentStageLatencies[stage] = [];
+      generation.stageEwmaLatencyMs[stage] = null;
+    }
+  };
+  const tripKindLabel = (kind) => (
+    kind === "timeout-streak" ? "连续超时"
+      : kind === "limit-saturation" ? "持续限流"
+        : kind === "fatal-request" ? "认证/额度异常"
+          : "错误率熔断"
+  );
 
   function eligible(generation, entry, state = statsOf(generation)) {
     if (generation.retired || !generation.preset.stages.includes(entry.stageKey)) return false;
     const attempt = attemptOf(generation, entry);
-    return !state.breakerBroken && !attempt?.refused && (attempt?.count || 0) < MAX_POOL_ROW_ATTEMPTS;
+    return !isPermanentlyTripped(generation, state)
+      && !attempt?.refused
+      && (attempt?.count || 0) < MAX_POOL_ROW_ATTEMPTS
+      && (attempt?.total || 0) < tp.maxRowRecoveryAttempts;
   }
 
   function add(preset) {
+    const startCap = Math.max(1, Math.min(Number(preset.concurrency) || 3, 3));
     const generation = {
-      preset, retired: false, attempts: new Map(),
+      preset, retired: false, attempts: new Map(), totalAttempts: new Map(),
       profile: { timeouts: 0, rateLimits: 0, refusals: 0, successes: 0, failures: 0, latencyMs: 0, characters: 0 },
       latency: emptyLatency(),
       stageLatency: Object.fromEntries(POOL_STAGES.map((stage) => [stage, emptyLatency()])),
@@ -134,10 +187,13 @@ function createPoolDispatch({
       consecutiveTimeouts: 0,
       timeoutCooldownUntil: 0,
       timeoutConcurrencyCap: null,
-      dispatch: createStageDispatch({
-        stageKey: "pool", label: `预设池·${preset.name}`, presets: [preset], fallbackConfig: preset,
-        policy, now, timers, wake, retryKeyOf: (entry) => keyOf(entry.stageKey, entry.item),
-      }),
+      timeoutRelaxSuccesses: 0,
+      timeoutCapUpdatedAt: 0,
+      peakConcurrencyObserved: startCap,
+      permanentTrip: null,
+      recovery: emptyRecovery(),
+      dispatch: createChannelDispatch(preset),
+      retiredDispatches: new Set(),
     };
     current.set(preset.presetId, generation);
     owned.add(generation);
@@ -187,11 +243,12 @@ function createPoolDispatch({
     return observed;
   }
 
-  function hasHealthyAlternative(generation, stageKey = null) {
+  function hasOtherActivePreset(generation, stageKey = null, { includeRecovering = false } = {}) {
     for (const other of current.values()) {
       if (other === generation || other.retired) continue;
+      if (!includeRecovering && isRecovering(other)) continue;
       const otherState = statsOf(other);
-      if (otherState.breakerBroken) continue;
+      if (isPermanentlyTripped(other, otherState)) continue;
       if (stageKey) {
         if (other.preset.stages.includes(stageKey)) return true;
       } else if (other.preset.stages.some((stage) => generation.preset.stages.includes(stage))) {
@@ -201,7 +258,16 @@ function createPoolDispatch({
     return false;
   }
 
+  const hasOtherNonPermanentPreset = (generation, stageKey = null) => (
+    hasOtherActivePreset(generation, stageKey, { includeRecovering: true })
+  );
+
+  const hasHealthyAlternative = (generation, stageKey = null) => (
+    hasOtherActivePreset(generation, stageKey, { includeRecovering: false })
+  );
+
   function effectiveTimeoutCooldownUntil(generation, timestamp, stageKey = null) {
+    if (isPermanentlyTripped(generation) || isRecovering(generation)) return 0;
     if (generation.timeoutCooldownUntil <= timestamp) return 0;
     return hasHealthyAlternative(generation, stageKey) ? generation.timeoutCooldownUntil : 0;
   }
@@ -218,9 +284,9 @@ function createPoolDispatch({
   function peerBaselineFor(stageKey, excludeGeneration, entry, timestamp) {
     let fastest = null;
     for (const other of current.values()) {
-      if (other === excludeGeneration || other.retired || other.consecutiveTimeouts > 0) continue;
+      if (other === excludeGeneration || other.retired || other.consecutiveTimeouts > 0 || isRecovering(other)) continue;
       const otherState = statsOf(other);
-      if (otherState.breakerBroken) continue;
+      if (isPermanentlyTripped(other, otherState)) continue;
       if (entry ? !eligible(other, entry, otherState) : !other.preset.stages.includes(stageKey)) continue;
       const info = peerSampleInfo(other, stageKey, timestamp);
       if (!info) continue;
@@ -236,7 +302,9 @@ function createPoolDispatch({
   }
 
   function effectiveQuotaOf(generation, state, timestamp) {
-    if (state.breakerBroken) return 0;
+    if (isPermanentlyTripped(generation, state)) return 0;
+    if (generation.recovery.state === "cooling" && generation.recovery.until > timestamp) return 0;
+    if (generation.recovery.state === "probing" || (generation.recovery.state === "cooling" && generation.recovery.until <= timestamp)) return 1;
     const base = Math.max(1, state.concurrency);
     if (!hasHealthyAlternative(generation)) return base;
     let quota = generation.timeoutConcurrencyCap != null
@@ -256,10 +324,70 @@ function createPoolDispatch({
     return Math.max(1, quota);
   }
 
+  function retireCurrentDispatch(generation) {
+    const oldDispatch = generation.dispatch;
+    oldDispatch.cancelWakeups();
+    if (oldDispatch.snapshot().inFlight > 0) {
+      generation.retiredDispatches.add(oldDispatch);
+    } else {
+      oldDispatch.dispose();
+    }
+  }
+
+  function cleanupDispatch(generation, targetDispatch) {
+    if (targetDispatch !== generation.dispatch && targetDispatch.snapshot().inFlight === 0) {
+      targetDispatch.dispose();
+      generation.retiredDispatches.delete(targetDispatch);
+    }
+  }
+
   function cleanup(generation) {
-    if (!generation.retired || statsOf(generation).inFlight) return;
+    if (!generation.retired || activeInFlightCount(generation) > 0) return;
     generation.dispatch.dispose();
+    for (const oldDispatch of generation.retiredDispatches) oldDispatch.dispose();
+    generation.retiredDispatches.clear();
     owned.delete(generation);
+  }
+
+  function enterRecovery(generation, trip, timestamp, events, knownConcurrency = null) {
+    const canRecover = !generation.retired
+      && mode === "loop"
+      && trip
+      && trip.kind !== "fatal-request"
+      && (trip.kind !== "limit-saturation" || hasOtherNonPermanentPreset(generation));
+    if (!canRecover) {
+      generation.permanentTrip = trip;
+      generation.recovery = emptyRecovery();
+      return false;
+    }
+    const peak = Math.max(generation.peakConcurrencyObserved, Number(knownConcurrency) || 0, 1);
+    generation.peakConcurrencyObserved = peak;
+    const ladder = trip.kind === "limit-saturation" ? tp.limitRecoveryCooldownsMs : tp.recoveryCooldownsMs;
+    const cooldownMs = ladder[0];
+    const threshold = Math.max(2, Math.floor(peak / 2));
+    retireCurrentDispatch(generation);
+    generation.dispatch = createChannelDispatch(generation.preset, 1, threshold);
+    generation.recovery = {
+      state: "cooling",
+      kind: trip.kind,
+      cycle: 1,
+      ladder,
+      until: timestamp + cooldownMs,
+      probeInFlight: false,
+    };
+    generation.consecutiveTimeouts = 0;
+    generation.timeoutCooldownUntil = 0;
+    generation.timeoutConcurrencyCap = null;
+    generation.timeoutRelaxSuccesses = 0;
+    scheduleWake(generation.recovery.until);
+    for (let idx = events.length - 1; idx >= 0; idx -= 1) {
+      if (events[idx].type === "trip") events.splice(idx, 1);
+    }
+    events.push({
+      type: "log",
+      message: `[熔断恢复] 预设 ${generation.preset.name} 触发${tripKindLabel(trip.kind)}，进入第 1/${ladder.length} 档恢复冷却（${formatDuration(cooldownMs)}），冷却后单发探测恢复；其他可用预设继续处理。`,
+    });
+    return true;
   }
 
   function cancelWatchdog() {
@@ -273,7 +401,10 @@ function createPoolDispatch({
     wakeTimer = null;
     wakeAt = 0;
     cancelWatchdog();
-    for (const generation of owned) generation.dispatch.cancelWakeups();
+    for (const generation of owned) {
+      generation.dispatch.cancelWakeups();
+      for (const oldDispatch of generation.retiredDispatches) oldDispatch.cancelWakeups();
+    }
   }
 
   function scheduleWake(timestamp) {
@@ -332,9 +463,9 @@ function createPoolDispatch({
     if (mode === "loop" && best.reason === "default" && !coldStartFailoverRows.has(rowKey)) {
       let idlePeer = null;
       for (const other of current.values()) {
-        if (other === generation || other.retired) continue;
+        if (other === generation || other.retired || isRecovering(other)) continue;
         const otherState = statsOf(other);
-        if (otherState.breakerBroken || !eligible(other, entry, otherState)) continue;
+        if (isPermanentlyTripped(other, otherState) || !eligible(other, entry, otherState)) continue;
         if (attemptOf(other, entry).count > 0) continue;
         if (otherState.inFlight >= effectiveQuotaOf(other, otherState, timestamp)) continue;
         const waitUntil = Math.max(otherState.retryAt || 0, effectiveTimeoutCooldownUntil(other, timestamp, stageKey));
@@ -459,9 +590,9 @@ function createPoolDispatch({
     const genLat = effectiveLatencyMs(generation, stageKey, timestamp);
     const fasterPeers = [];
     for (const other of current.values()) {
-      if (other === generation || other.retired || other.consecutiveTimeouts > 0) continue;
+      if (other === generation || other.retired || other.consecutiveTimeouts > 0 || isRecovering(other)) continue;
       const otherState = statsOf(other);
-      if (otherState.breakerBroken || !eligible(other, entry, otherState)) continue;
+      if (isPermanentlyTripped(other, otherState) || !eligible(other, entry, otherState)) continue;
       const info = peerSampleInfo(other, stageKey, timestamp);
       if (!info) continue;
       const isFaster = generation.consecutiveTimeouts > 0
@@ -512,7 +643,17 @@ function createPoolDispatch({
     for (let position = 0; position < total; position += 1) {
       const generation = generations[position];
       const state = statsOf(generation);
-      if (state.breakerBroken) continue;
+      generation.peakConcurrencyObserved = Math.max(generation.peakConcurrencyObserved, state.concurrency || 0);
+      if (isPermanentlyTripped(generation, state)) continue;
+      if (generation.recovery.state === "cooling") {
+        if (generation.recovery.until > timestamp) {
+          scheduleWake(generation.recovery.until);
+          continue;
+        }
+        generation.recovery.state = "probing";
+        generation.recovery.probeInFlight = false;
+      }
+      if (generation.recovery.state === "probing" && (generation.recovery.probeInFlight || state.inFlight > 0)) continue;
       const quota = effectiveQuotaOf(generation, state, timestamp);
       if (state.inFlight >= quota) continue;
       const entry = candidateFor(generation, isStageEnabled, state);
@@ -523,7 +664,7 @@ function createPoolDispatch({
         continue;
       }
       if (state.presets[0]?.breakerState === "half-open" && state.inFlight) continue;
-      if (shouldHoldForFasterPeers(generation, entry, timestamp)) continue;
+      if (generation.recovery.state !== "probing" && shouldHoldForFasterPeers(generation, entry, timestamp)) continue;
       candidates.push({
         generation,
         position,
@@ -560,16 +701,22 @@ function createPoolDispatch({
 
     for (const chosen of candidates) {
       const { generation, position, entry } = chosen;
-      generation.dispatch.enqueue(entry);
-      const next = generation.dispatch.take();
+      const activeDispatch = generation.dispatch;
+      activeDispatch.enqueue(entry);
+      const next = activeDispatch.take();
       if (!next) {
-        generation.dispatch.drainPending();
+        activeDispatch.drainPending();
         continue;
       }
       pending.splice(pending.indexOf(entry), 1);
       entry.item.presetId = generation.preset.presetId;
       entry.item.presetConfig = next.item.presetConfig;
-      requests.set(next.request, { generation, entry, startedAt: timestamp, recordedKinds: new Set() });
+      const isRecoveryProbe = generation.recovery.state === "probing";
+      if (isRecoveryProbe) generation.recovery.probeInFlight = true;
+      requests.set(next.request, {
+        generation, dispatch: activeDispatch, entry, startedAt: timestamp,
+        recordedKinds: new Set(), isRecoveryProbe,
+      });
       stageTurns[entry.stageKey] = ++turn;
       presetCursor = (position + 1) % total;
       return { stageKey: entry.stageKey, item: entry.item, request: next.request };
@@ -581,23 +728,40 @@ function createPoolDispatch({
     const record = requests.get(request);
     if (!record || disposed) return { retry: false, events: [] };
     if (options.stopped) record.stopped = true;
-    const { generation, entry } = record;
+    const { generation, dispatch: targetDispatch, entry } = record;
+    const isStaleGeneration = generation.retired || targetDispatch !== generation.dispatch;
     const kind = options.error ? classifyAiError(options.error) : "";
     const isTimeout = kind === "timeout" || options.error?.code === "REQUEST_TIMEOUT";
     const isAdaptiveFailover = options.kind === "failure" && isTimeout
       && options.error?.adaptiveTimeout === true
       && (options.error?.adaptiveReason === "peer_baseline" || options.error?.adaptiveReason === "cold_start_failover");
     const nextStreak = generation.consecutiveTimeouts + 1;
-    const skipBreakerSample = isAdaptiveFailover && !generation.retired && nextStreak < tp.adaptiveBreakerStreak;
+    const skipBreakerSample = !record.isRecoveryProbe
+      && isAdaptiveFailover
+      && !isStaleGeneration
+      && nextStreak < tp.adaptiveBreakerStreak;
     const beforeState = statsOf(generation);
+    generation.peakConcurrencyObserved = Math.max(generation.peakConcurrencyObserved, beforeState.concurrency || 0);
 
     const dispatchOptions = skipBreakerSample ? { ...options, kind: "not-limited" } : options;
-    const result = generation.dispatch.feedback(request, dispatchOptions);
-    const returned = generation.dispatch.drainPending();
+    const result = targetDispatch.feedback(request, dispatchOptions);
+    const returned = targetDispatch.drainPending();
     for (const retry of returned) {
       if (!pending.includes(retry)) pending.unshift(retry);
     }
-    if (generation.retired) result.events = result.events.filter((event) => event.type !== "trip");
+    if (isStaleGeneration) {
+      if (!options.stopped && !record.recordedKinds.has(options.kind)) {
+        record.recordedKinds.add(options.kind);
+        if (kind === "refusal" || options.kind === "refusal") {
+          const key = keyOf(entry.stageKey, entry.item);
+          const rows = refusals.get(generation.preset.presetId) || new Set();
+          refusals.set(generation.preset.presetId, rows);
+          rows.add(key);
+        }
+      }
+      result.events = result.events.filter((event) => event.type !== "trip");
+      return result;
+    }
 
     if (!options.stopped && !record.recordedKinds.has(options.kind)) {
       record.recordedKinds.add(options.kind);
@@ -606,42 +770,137 @@ function createPoolDispatch({
       if (failed) {
         const key = keyOf(entry.stageKey, entry.item);
         generation.attempts.set(key, (generation.attempts.get(key) || 0) + 1);
+        generation.totalAttempts.set(key, (generation.totalAttempts.get(key) || 0) + 1);
         if (isRefusal) {
           const rows = refusals.get(generation.preset.presetId) || new Set();
           refusals.set(generation.preset.presetId, rows);
           rows.add(key);
         }
       }
-      if (!generation.retired) {
-        if (isTimeout) generation.profile.timeouts += 1;
-        if (options.kind === "rate-limit") generation.profile.rateLimits += 1;
-        if (isRefusal) generation.profile.refusals += 1;
-        if (failed) generation.profile.failures += 1;
-        if (options.kind === "success") {
-          generation.profile.successes += 1;
+      if (isTimeout) generation.profile.timeouts += 1;
+      if (options.kind === "rate-limit") generation.profile.rateLimits += 1;
+      if (isRefusal) generation.profile.refusals += 1;
+      if (failed) generation.profile.failures += 1;
+      if (options.kind === "success") generation.profile.successes += 1;
+
+      if (record.isRecoveryProbe) {
+        generation.recovery.probeInFlight = false;
+        result.events = result.events.filter((event) => event.type !== "trip");
+        if (options.kind === "fatal") {
+          generation.recovery = emptyRecovery();
+          generation.permanentTrip = { kind: "fatal-request" };
+          result.events.push({ type: "trip", trip: generation.permanentTrip, presetId: generation.preset.presetId });
+        } else if (options.kind === "success" || isRefusal) {
+          generation.recovery = emptyRecovery();
+          generation.attempts.clear();
+          clearGenerationLatencies(generation);
           generation.consecutiveTimeouts = 0;
           generation.timeoutCooldownUntil = 0;
-          if (generation.timeoutConcurrencyCap != null) {
-            const relaxed = Math.min(beforeState.concurrency, generation.timeoutConcurrencyCap * 2);
-            generation.timeoutConcurrencyCap = relaxed >= beforeState.concurrency ? null : relaxed;
-          }
-        } else if (options.kind === "failure" && isTimeout) {
-          generation.consecutiveTimeouts = nextStreak;
-          if (hasHealthyAlternative(generation, entry.stageKey)) {
-            const nextCap = nextStreak === 1 ? Math.max(1, Math.floor(beforeState.concurrency / 2)) : 1;
-            generation.timeoutConcurrencyCap = generation.timeoutConcurrencyCap != null
-              ? Math.min(generation.timeoutConcurrencyCap, nextCap)
-              : nextCap;
-            const cooldownMs = tp.timeoutCooldownsMs[Math.min(nextStreak - 1, tp.timeoutCooldownsMs.length - 1)];
-            generation.timeoutCooldownUntil = Math.max(generation.timeoutCooldownUntil, now() + cooldownMs);
-            scheduleWake(generation.timeoutCooldownUntil);
+          generation.timeoutConcurrencyCap = null;
+          generation.timeoutRelaxSuccesses = 0;
+          result.events.push(
+            { type: "log", message: `[熔断恢复] 预设 ${generation.preset.name} 探测成功，重新加入循环派发（从并发 1 起步慢启动）。` },
+            { type: "recovered", presetId: generation.preset.presetId },
+          );
+        } else {
+          const nextCycle = generation.recovery.cycle + 1;
+          const ladder = generation.recovery.ladder;
+          const isRateLimit = options.kind === "rate-limit";
+          if (nextCycle <= ladder.length) {
+            const cooldownMs = ladder[nextCycle - 1];
+            const peak = Math.max(generation.peakConcurrencyObserved, 1);
+            const threshold = Math.max(2, Math.floor(peak / 2));
+            retireCurrentDispatch(generation);
+            generation.dispatch = createChannelDispatch(generation.preset, 1, threshold);
+            generation.recovery = {
+              ...generation.recovery,
+              state: "cooling",
+              cycle: nextCycle,
+              until: now() + cooldownMs,
+              probeInFlight: false,
+            };
+            generation.consecutiveTimeouts = 0;
+            generation.timeoutCooldownUntil = 0;
+            scheduleWake(generation.recovery.until);
+            if (isRateLimit) {
+              if (!pending.includes(entry)) pending.unshift(entry);
+              result.retry = true;
+            }
             result.events.push({
               type: "log",
-              message: `[超时调度] 预设 ${generation.preset.name} 连续超时 ${nextStreak} 次，有效并发收紧至 ${generation.timeoutConcurrencyCap}，冷却 ${formatDuration(cooldownMs)}（存在其他健康预设时优先生效）。`,
+              message: `[熔断恢复] 预设 ${generation.preset.name} 第 ${nextCycle - 1}/${ladder.length} 档探测仍${isRateLimit ? "受限" : "失败"}，继续冷却 ${formatDuration(cooldownMs)}（第 ${nextCycle}/${ladder.length} 档）。`,
             });
+          } else {
+            const finalKind = isRateLimit ? "limit-saturation" : (generation.recovery.kind || "failure-rate");
+            generation.permanentTrip = { kind: finalKind, cycles: ladder.length };
+            generation.recovery = emptyRecovery();
+            if (isRateLimit) {
+              for (const retryItem of returned) {
+                const pos = pending.indexOf(retryItem);
+                if (pos >= 0) pending.splice(pos, 1);
+              }
+              result.retry = false;
+            }
+            result.events.push(
+              { type: "log", message: `[熔断恢复] 预设 ${generation.preset.name} 连续 ${ladder.length} 档冷却探测均未恢复，已在本轮停用。` },
+              { type: "trip", trip: generation.permanentTrip, presetId: generation.preset.presetId },
+            );
           }
         }
+        return result;
       }
+
+      if (isPermanentlyTripped(generation, beforeState)) {
+        result.events = result.events.filter((event) => event.type !== "trip");
+        return result;
+      }
+
+      const tripEvent = result.events.find((event) => event.type === "trip");
+      if (tripEvent) {
+        enterRecovery(generation, tripEvent.trip, now(), result.events, beforeState.concurrency);
+        return result;
+      }
+
+      if (options.kind === "success") {
+        generation.consecutiveTimeouts = 0;
+        generation.timeoutCooldownUntil = 0;
+        if (generation.timeoutConcurrencyCap != null) {
+          generation.timeoutRelaxSuccesses += 1;
+          const stepInterval = Number(policy?.minStepIntervalMs ?? 3000);
+          if (generation.timeoutRelaxSuccesses >= generation.timeoutConcurrencyCap
+            && now() - generation.timeoutCapUpdatedAt >= stepInterval) {
+            const relaxed = Math.min(beforeState.concurrency, generation.timeoutConcurrencyCap * 2);
+            generation.timeoutConcurrencyCap = relaxed >= beforeState.concurrency ? null : relaxed;
+            generation.timeoutRelaxSuccesses = 0;
+            generation.timeoutCapUpdatedAt = now();
+          }
+        }
+      } else if (options.kind === "failure" && isTimeout) {
+        generation.consecutiveTimeouts = nextStreak;
+        if (nextStreak >= tp.consecutiveTimeoutTripStreak) {
+          const streakTrip = { kind: "timeout-streak", consecutiveTimeouts: nextStreak };
+          if (!enterRecovery(generation, streakTrip, now(), result.events, beforeState.concurrency)) {
+            result.events.push({ type: "trip", trip: streakTrip, presetId: generation.preset.presetId });
+          }
+        } else if (hasHealthyAlternative(generation, entry.stageKey)) {
+          const nextCap = nextStreak === 1 ? Math.max(1, Math.floor(beforeState.concurrency / 2)) : 1;
+          generation.timeoutConcurrencyCap = generation.timeoutConcurrencyCap != null
+            ? Math.min(generation.timeoutConcurrencyCap, nextCap)
+            : nextCap;
+          generation.timeoutRelaxSuccesses = 0;
+          generation.timeoutCapUpdatedAt = now();
+          const cooldownMs = tp.timeoutCooldownsMs[Math.min(nextStreak - 1, tp.timeoutCooldownsMs.length - 1)];
+          generation.timeoutCooldownUntil = Math.max(generation.timeoutCooldownUntil, now() + cooldownMs);
+          scheduleWake(generation.timeoutCooldownUntil);
+          result.events.push({
+            type: "log",
+            message: `[超时调度] 预设 ${generation.preset.name} 连续超时 ${nextStreak} 次，有效并发收紧至 ${generation.timeoutConcurrencyCap}，冷却 ${formatDuration(cooldownMs)}（存在其他健康预设时优先生效）。`,
+          });
+        }
+      }
+    } else if (record.isRecoveryProbe && options.stopped) {
+      generation.recovery.probeInFlight = false;
+      result.events = result.events.filter((event) => event.type !== "trip");
     }
     return result;
   }
@@ -651,8 +910,9 @@ function createPoolDispatch({
     if (!record) return false;
     requests.delete(request);
     activeCalls.delete(request);
-    const { generation, entry } = record;
-    if (!generation.retired) {
+    const { generation, dispatch: targetDispatch, entry } = record;
+    const isStaleGeneration = generation.retired || targetDispatch !== generation.dispatch;
+    if (!isStaleGeneration) {
       const elapsed = Math.max(0, now() - record.startedAt);
       generation.profile.latencyMs += elapsed;
       generation.profile.characters += sizeOf(entry.item);
@@ -664,7 +924,8 @@ function createPoolDispatch({
         recordLatencySample(generation, entry.stageKey, elapsed);
       }
     }
-    const released = generation.dispatch.release(request, options);
+    const released = targetDispatch.release(request, options);
+    cleanupDispatch(generation, targetDispatch);
     cleanup(generation);
     if (!activeCalls.size) cancelWatchdog();
     else evaluateInFlightTimeouts();
@@ -698,22 +959,39 @@ function createPoolDispatch({
       const running = active.filter((record) => record.generation === generation);
       const waiting = counts.get(generation) > 0;
       const quota = effectiveQuotaOf(generation, state, timestamp);
+      const permTripped = isPermanentlyTripped(generation, state);
+      const inRecoveryCooling = !permTripped && generation.recovery.state === "cooling" && generation.recovery.until > timestamp;
+      const inRecoveryProbing = !permTripped && (generation.recovery.state === "probing"
+        || (generation.recovery.state === "cooling" && generation.recovery.until <= timestamp));
+      const breakerState = permTripped ? "tripped"
+        : inRecoveryCooling ? "open"
+          : inRecoveryProbing ? "half-open"
+            : value.breakerState;
       const timeoutCooldownUntil = effectiveTimeoutCooldownUntil(generation, timestamp, stageKey);
       const hasTimeoutCooldown = timeoutCooldownUntil > timestamp && (waiting || queue.length === 0);
-      const effectiveRetryAt = hasTimeoutCooldown ? Math.max(value.retryAt || 0, timeoutCooldownUntil) : value.retryAt;
-      const effectiveWaitReason = hasTimeoutCooldown ? "cooldown" : value.waitReason;
+      const hasRecoveryCooldown = inRecoveryCooling;
+      const effectiveRetryAt = hasRecoveryCooldown
+        ? Math.max(value.retryAt || 0, generation.recovery.until)
+        : hasTimeoutCooldown ? Math.max(value.retryAt || 0, timeoutCooldownUntil) : value.retryAt;
+      const effectiveWaitReason = (hasRecoveryCooldown || hasTimeoutCooldown) ? "cooldown" : value.waitReason;
+      const showWait = !permTripped && ((waiting && Boolean(effectiveWaitReason)) || hasTimeoutCooldown || hasRecoveryCooldown);
       return {
         ...value, ...latency,
         quota,
+        breakerState,
+        breakerTripped: permTripped,
+        breakerTripKind: generation.permanentTrip?.kind || value.breakerTripKind || "",
+        recoveryCycle: generation.recovery.cycle || 0,
+        recoveryCycles: generation.recovery.ladder.length || 0,
         averageLatencyMs: latency.latencySamples ? latency.latencyTotalMs / latency.latencySamples : null,
         recentLatencyMs: observedLatencyMs(generation, stageKey),
         consecutiveTimeouts: generation.consecutiveTimeouts,
-        slowThrottled: !value.breakerTripped && quota < state.concurrency,
+        slowThrottled: !permTripped && quota < state.concurrency,
         stages: [...generation.preset.stages], stagePriorities: { ...generation.preset.stagePriorities },
         pending: counts.get(generation), inFlight: running.length,
         activeRows: running.map((record) => indexOf(record.entry.item)),
-        waitReason: waiting || hasTimeoutCooldown ? effectiveWaitReason : "",
-        retryAt: waiting || hasTimeoutCooldown ? effectiveRetryAt : 0,
+        waitReason: showWait ? effectiveWaitReason : "",
+        retryAt: showWait ? effectiveRetryAt : 0,
         profile: { ...generation.profile }, initialConcurrency: state.initialConcurrency,
       };
     });
@@ -747,8 +1025,9 @@ function createPoolDispatch({
   }
 
   function updatePresets(incomingPresets, options = {}) {
-    if (disposed) return { added: [], removed: [], fallback: false, rejected: true };
+    if (disposed) return { added: [], removed: [], reset: [], fallback: false, rejected: true };
     if (typeof options.priorityEnabled === "boolean") priorityEnabled = options.priorityEnabled;
+    const resetIds = new Set(Array.isArray(options.resetPresetIds) ? options.resetPresetIds.map(String).filter(Boolean) : []);
     const incoming = [...new Map(normalizePresetPool(incomingPresets).map(normalizePoolPreset)
       .map((preset) => [preset.presetId, preset])).values()];
     const ids = new Set(incoming.map((preset) => preset.presetId));
@@ -758,27 +1037,49 @@ function createPoolDispatch({
       current.delete(id);
       generation.retired = true;
       generation.dispatch.cancelWakeups();
+      for (const oldDispatch of generation.retiredDispatches) oldDispatch.cancelWakeups();
       removed.push(id);
       cleanup(generation);
     }
     const added = [];
+    const reset = [];
     for (const preset of incoming) {
       const existing = current.get(preset.presetId);
-      if (existing) {
+      if (existing && resetIds.has(preset.presetId)) {
+        current.delete(preset.presetId);
+        existing.retired = true;
+        existing.dispatch.cancelWakeups();
+        for (const oldDispatch of existing.retiredDispatches) oldDispatch.cancelWakeups();
+        cleanup(existing);
+        add(preset);
+        reset.push(preset.presetId);
+      } else if (existing) {
         existing.preset = { ...existing.preset, stages: preset.stages, stagePriorities: preset.stagePriorities };
       } else {
         add(preset);
         added.push(preset.presetId);
       }
     }
+    if (reset.length) {
+      const ordered = new Map();
+      for (const preset of incoming) {
+        const entry = current.get(preset.presetId);
+        if (entry) ordered.set(preset.presetId, entry);
+      }
+      current.clear();
+      for (const [id, entry] of ordered) current.set(id, entry);
+    }
     evaluateInFlightTimeouts();
-    return { added, removed, fallback: false };
+    return { added, removed, reset, fallback: false };
   }
 
   function dispose() {
     disposed = true;
     cancelWakeups();
-    for (const generation of owned) generation.dispatch.dispose();
+    for (const generation of owned) {
+      generation.dispatch.dispose();
+      for (const oldDispatch of generation.retiredDispatches) oldDispatch.dispose();
+    }
   }
 
   updatePresets(presets);

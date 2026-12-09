@@ -43,6 +43,9 @@ const CONCURRENCY_POLICY = Object.freeze({
   pauseRampPressure: 0.5,
   // 熔断冷却后慢启动阈值的下限：至少回到 2，否则恢复后永远只有 1。
   breakerRestartFloor: 2,
+  // 高并发下遇到超时的乘性退让比例与门槛：低并发继续温和 -1，高并发时及时压低防止雪崩熔断。
+  timeoutStepDownRatio: 0.7,
+  timeoutRatioMinConcurrency: 8,
 });
 
 function defaultClamp(value, min, max, fallback) {
@@ -60,13 +63,24 @@ function createStageController({
   label,
   config,
   fallbackConcurrency = AI_CONCURRENCY_LIMITS.defaultConcurrency,
+  initialConcurrencyOverride = null,
+  slowStartThresholdOverride = null,
   clampInteger = defaultClamp,
   now = Date.now,
 } = {}) {
   // config.concurrency 就是并发上限（cleanConfig / cleanSubStageConfig 已折算旧口径），没配时取阶段默认值。
   const rawCap = config?.concurrency != null ? Number(config.concurrency) : fallbackConcurrency;
   const cap = clampInteger(rawCap, AI_CONCURRENCY_LIMITS.min, AI_CONCURRENCY_LIMITS.max, fallbackConcurrency);
-  const initial = initialConcurrencyFor(cap);
+  const defaultInitial = initialConcurrencyFor(cap);
+  const rawInitial = Number(initialConcurrencyOverride);
+  const initial = Number.isFinite(rawInitial) && rawInitial > 0
+    ? clampInteger(rawInitial, AI_CONCURRENCY_LIMITS.min, cap, defaultInitial)
+    : defaultInitial;
+  const rawThreshold = Number(slowStartThresholdOverride);
+  const thresholdFloor = Math.min(cap, CONCURRENCY_POLICY.breakerRestartFloor);
+  const slowStartThreshold = Number.isFinite(rawThreshold) && rawThreshold > 0
+    ? clampInteger(rawThreshold, thresholdFloor, cap, cap)
+    : cap;
   return {
     stageKey,
     label,
@@ -75,7 +89,7 @@ function createStageController({
     initialConcurrency: initial,
     currentConcurrency: initial,
     // 慢启动阈值：当前并发低于它时翻倍增加，达到后转加法增加。首次限流或过载之前等于上限。
-    slowStartThreshold: cap,
+    slowStartThreshold,
     // 本轮拥塞开始时记录的最高并发数；0 表示没有需要谨慎恢复的受限并发数。
     knownLimit: 0,
     rampPaused: false,
@@ -156,10 +170,15 @@ function stepDownOnLimit(ctrl, { now = Date.now(), startedAt = null, minConcurre
   return decrease(ctrl, nextConcurrencyAfterLimit(ctrl.currentConcurrency, minConcurrency), { now, startedAt, policy });
 }
 
-// 过载型失败（超时、5xx、断连）：温和地 -1。
-function stepDownOnOverload(ctrl, { now = Date.now(), startedAt = null, minConcurrency = 1, policy = CONCURRENCY_POLICY } = {}) {
+// 过载型失败（超时、5xx、断连）：低并发与非超时温和 -1；高并发（> 8）遇到超时按 0.7 乘性退让。
+function stepDownOnOverload(ctrl, { now = Date.now(), startedAt = null, minConcurrency = 1, policy = CONCURRENCY_POLICY, kind = "" } = {}) {
   ctrl.consecutiveSuccesses = 0;
-  return decrease(ctrl, Math.max(minConcurrency, ctrl.currentConcurrency - 1), { now, startedAt, policy });
+  const ratioFloor = Number(policy.timeoutRatioMinConcurrency ?? CONCURRENCY_POLICY.timeoutRatioMinConcurrency ?? 8);
+  const ratio = Number(policy.timeoutStepDownRatio ?? CONCURRENCY_POLICY.timeoutStepDownRatio ?? 0.7);
+  const next = kind === "timeout" && ctrl.currentConcurrency > ratioFloor
+    ? Math.max(minConcurrency, Math.floor(ctrl.currentConcurrency * ratio))
+    : Math.max(minConcurrency, ctrl.currentConcurrency - 1);
+  return decrease(ctrl, next, { now, startedAt, policy });
 }
 
 // 断路器刚打开（或探测再次失败，进入下一档冷却）：并发降至最低，恢复后从最低并发开始慢启动。
