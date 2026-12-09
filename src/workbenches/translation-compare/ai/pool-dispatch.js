@@ -425,11 +425,11 @@ function createPoolDispatch({
     watchdogTimer = timers.setTimeout(() => {
       watchdogTimer = null;
       watchdogAt = 0;
-      if (!disposed) evaluateInFlightTimeouts();
+      if (!disposed) evaluateInFlightTimeouts({ fromTimer: true });
     }, Math.max(10, timestamp - now()));
   }
 
-  function computeTimeout(request, timestamp = now()) {
+  function computeTimeout(request, timestamp = now(), { claimedFailoverSlots = null } = {}) {
     const fallback = { timeoutMs: tp.maxTimeoutMs, reason: "default", referenceMs: null, referencePresetName: "" };
     const record = requests.get(request);
     if (!record) return fallback;
@@ -460,17 +460,34 @@ function createPoolDispatch({
       }
     }
 
-    if (mode === "loop" && best.reason === "default" && !coldStartFailoverRows.has(rowKey)) {
+    const selfObserved = generation.profile.successes >= tp.minPeerSamples
+      ? observedLatencyMs(generation, stageKey)
+      : null;
+
+    if (mode === "loop"
+      && !peer
+      && best.reason === "default"
+      && !coldStartFailoverRows.has(rowKey)
+      && (selfObserved == null || selfObserved < tp.coldStartFailoverMs)) {
       let idlePeer = null;
+      let idlePeerQuota = 0;
       for (const other of current.values()) {
-        if (other === generation || other.retired || isRecovering(other)) continue;
+        if (other === generation || other.retired || other.consecutiveTimeouts > 0 || isRecovering(other)) continue;
         const otherState = statsOf(other);
         if (isPermanentlyTripped(other, otherState) || !eligible(other, entry, otherState)) continue;
         if (attemptOf(other, entry).count > 0) continue;
-        if (otherState.inFlight >= effectiveQuotaOf(other, otherState, timestamp)) continue;
+        const otherQuota = effectiveQuotaOf(other, otherState, timestamp);
+        // 仅真正完全空闲且无未领待办的健康同行才触发冷启动尾单切换，避免有队列或同行在忙时互相误杀。
+        if (otherState.inFlight > 0 || otherQuota <= 0) continue;
+        const claimed = claimedFailoverSlots?.get(other.preset.presetId) || 0;
+        if (claimed >= otherQuota) continue;
         const waitUntil = Math.max(otherState.retryAt || 0, effectiveTimeoutCooldownUntil(other, timestamp, stageKey));
         if (waitUntil > timestamp) continue;
+        const otherObserved = observedLatencyMs(other, stageKey);
+        if (otherObserved != null && otherObserved >= tp.coldStartFailoverMs) continue;
+        if (pending.some((queued) => eligible(other, queued, otherState))) continue;
         idlePeer = other;
+        idlePeerQuota = otherQuota;
         break;
       }
       if (idlePeer && tp.coldStartFailoverMs < best.timeoutMs) {
@@ -478,7 +495,9 @@ function createPoolDispatch({
           timeoutMs: tp.coldStartFailoverMs,
           reason: "cold_start_failover",
           referenceMs: null,
+          referencePresetId: idlePeer.preset.presetId,
           referencePresetName: idlePeer.preset.name,
+          referencePeerQuota: idlePeerQuota,
         };
       }
     }
@@ -503,23 +522,36 @@ function createPoolDispatch({
     return best;
   }
 
-  function evaluateInFlightTimeouts() {
+  function evaluateInFlightTimeouts({ fromTimer = false } = {}) {
     if (disposed || !activeCalls.size) {
       cancelWatchdog();
       return;
     }
     const timestamp = now();
+    const claimedFailoverSlots = new Map();
     let earliestDeadline = 0;
     for (const [request, call] of [...activeCalls]) {
       if (call.triggered) continue;
-      const budget = computeTimeout(request, timestamp);
+      const budget = computeTimeout(request, timestamp, { claimedFailoverSlots });
       if (budget.reason === "default") continue;
       const elapsed = Math.max(0, timestamp - call.startedAt);
       if (elapsed >= budget.timeoutMs) {
+        if (budget.reason === "cold_start_failover" && !fromTimer) {
+          // 同步释放/热更新窗口里外层可能紧接着补队与派发，推迟到下个定时器 tick 再复核同行是否确实持续空闲。
+          const deferred = timestamp + 10;
+          if (!earliestDeadline || deferred < earliestDeadline) earliestDeadline = deferred;
+          continue;
+        }
         call.triggered = true;
         const { generation, entry } = call.record;
         if (budget.reason === "cold_start_failover") {
           coldStartFailoverRows.add(keyOf(entry.stageKey, entry.item));
+          if (budget.referencePresetId) {
+            claimedFailoverSlots.set(
+              budget.referencePresetId,
+              (claimedFailoverSlots.get(budget.referencePresetId) || 0) + 1,
+            );
+          }
         }
         call.abort({
           ...budget,
@@ -1090,6 +1122,7 @@ function createPoolDispatch({
     cancelWakeups, dispose,
   }]));
   return {
+    maxTimeoutMs: tp.maxTimeoutMs,
     stages,
     take,
     snapshot,

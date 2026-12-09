@@ -169,6 +169,19 @@
   4. 拦截已熔断及旧代次通道的迟到并发调整；页面在预设卡片展示半开「探测恢复中」与「恢复」按钮支持运行时手动原地恢复。
 - **回归**：`node --test scripts/concurrency-controller.test.js scripts/stage-dispatch.test.js scripts/pool-dispatch.test.js scripts/ai-shared-pool.test.js scripts/ai-pool-flow-client.test.js`。
 
+### 循环模式冷启动或全慢预设下，在途请求在 90 秒被批量误杀并连环熔断
+
+- **现象**：共享池里多条较慢预设刚启动或高延迟运行（单次超过 90 秒、低于 5 分钟），池中明明还有大量待审行，在途请求却在 90 秒被大量本地中止或跳过看门狗计数，进而堆满连续超时并引发全池连环冷却停用。
+- **根因**：
+  1. `ai-proofread.js` 的 `fetchJson` 曾把发包瞬间的 `computeTimeout()` 静态传给底层 `sharedFetchJson` 计时器：同步发包尚未喂满同行时读到 90 秒 `cold_start_failover`，或者快预设稍后停用，底层 fetch 仍按发包瞬间的旧预算硬杀且绕过 `coldStartFailoverRows` 记录；
+  2. `pool-dispatch.js` 的 `cold_start_failover` 只判断同行 `inFlight < quota`，未检查同行是否真正完全空闲（`inFlight === 0`）以及 `pending` 队列是否已空，导致刚释放或并发爬坡瞬间尚未 `dispatch()` 时，同一批把所有其他预设的 90 秒在途请求批量斩断；
+  3. `computeTimeout()` 依据 `ms < best.timeoutMs` 判定同行基线生效，慢同行样本（例如 85 秒 × 4）封顶到 300 秒后 `ms < 300000` 为 `false`，反过来退回 `best.reason === "default"` 并再次跌入 90 秒 `cold_start_failover`。
+- **当前实现**：
+  1. `fetchJson` 仅持有共享池硬上限，所有动态超时一律由池级看门狗实时重算触发；
+  2. 同行存在非慢样本即认定已脱离冷启动（即使推算值封顶至 `maxTimeoutMs` 也不跌回 `cold_start_failover`）；自身已有足够慢样本（≥ `minPeerSamples` 且观测 ≥ `coldStartFailoverMs`）同样跳过 `cold_start_failover`；
+  3. `cold_start_failover` 严格要求同行完全空闲（`inFlight === 0`）、队列无待办且本身未显式慢于冷启动阈值，按空闲同行配额受控切走，并将同步状态过渡期的切走推迟到下一轮定时器复核。
+- **回归**：`node --test scripts/pool-dispatch.test.js scripts/ai-shared-pool.test.js`。
+
 ### 余额不足显示「其他错误」或反复进入限流等待
 
 - **根因**：HTTP 402 和明确余额/额度耗尽未单独归类，旧分类可能落入「其他错误」，或把额度不足当作普通限流。

@@ -4149,8 +4149,13 @@ async function fetchJson(url, options, fetchOptions = {}) {
     if (stage) stageControllers[stage].add(controller);
   }
   const baseTimeoutMs = fetchOptions.timeoutMs || 90000;
-  const initialBudget = poolDispatcher && poolRequest ? poolDispatcher.computeTimeout(poolRequest) : null;
-  const effectiveTimeoutMs = initialBudget ? Math.min(baseTimeoutMs, initialBudget.timeoutMs || baseTimeoutMs) : baseTimeoutMs;
+  // 共享池的动态超时（peer_baseline / cold_start_failover / self_baseline）统一由池级看门狗
+  // 实时重算并触发中断，避免发包瞬间的瞬态预算（例如同步派发尚未喂满同行时的 90s，或快预设稍后停用）
+  // 静态锁死进底层 fetch 计时器且绕过 coldStartFailoverRows 登记；底层 fetch 仅持有硬上限。
+  const poolMaxTimeoutMs = poolDispatcher && poolRequest && Number.isFinite(poolDispatcher.maxTimeoutMs)
+    ? poolDispatcher.maxTimeoutMs
+    : baseTimeoutMs;
+  const effectiveTimeoutMs = Math.min(baseTimeoutMs, poolMaxTimeoutMs);
   let adaptiveAbortMeta = null;
   if (poolDispatcher && poolRequest) {
     poolDispatcher.attachCall(poolRequest, {
@@ -4184,11 +4189,6 @@ async function fetchJson(url, options, fetchOptions = {}) {
       timeoutError.cause = error;
       pushLog(`[超时调度] 第 ${adaptiveAbortMeta.rowIndex} 行（${STAGE_OUTCOME_LABELS[adaptiveAbortMeta.stageKey] || adaptiveAbortMeta.stageKey}）：${message}`);
       throw timeoutError;
-    }
-    if (error?.code === "REQUEST_TIMEOUT" && initialBudget && initialBudget.reason !== "default") {
-      error.adaptiveTimeout = true;
-      error.adaptiveReason = initialBudget.reason;
-      pushLog(`[超时调度] 预设请求触发收紧超时（${initialBudget.reason}）：${error.message}`);
     }
     throw error;
   } finally {

@@ -810,3 +810,142 @@ test("0 成功连续 6 次超时触发 timeout-streak 熔断，超时降额按�
   assert.equal(pool.snapshot().presets[0].breakerTripped, false);
   assert.equal(pool.snapshot().presets[0].quota, 3);
 });
+
+test("冷启动切换边界：慢同行封顶基线不跌回、有待办或同行在忙不误杀、同步过渡期推迟复核并按空闲配额切走", (t) => {
+  // 1. 慢同行基线封顶 maxTimeoutMs (300s) 时，peer 已建立样本，computeTimeout 为 default，不得跌回 90s cold_start_failover
+  const cappedClock = fixture(t, [preset("p1"), preset("p2")], { mode: "loop" });
+  cappedClock.pool.stages.stage1.enqueue([row(1), row(2), row(3)]);
+  const b1 = cappedClock.pool.take();
+  const b2 = cappedClock.pool.take();
+  const p2First = b1.item.presetId === "p2" ? b1 : b2;
+  const p1Held = b1.item.presetId === "p1" ? b1 : b2;
+  let p1CappedAbort = null;
+  cappedClock.pool.attachCall(p1Held.request, { startedAt: 10000, abort: (meta) => { p1CappedAbort = meta; } });
+  cappedClock.advance(85000);
+  finish(cappedClock.pool, p2First); // p2 样本 1: 85s
+  const p2Second = cappedClock.pool.take();
+  assert.equal(p2Second.item.presetId, "p2");
+  cappedClock.advance(85000);
+  finish(cappedClock.pool, p2Second); // p2 样本 2: 85s (85s * 4 = 340s -> 封顶 300s)
+  assert.equal(cappedClock.pool.snapshot().pending, 0, "p2 空闲且 pending 已空");
+  const cappedBudget = cappedClock.pool.computeTimeout(p1Held.request);
+  assert.equal(cappedBudget.reason, "default");
+  assert.equal(cappedBudget.timeoutMs, TIMEOUT_SCHEDULING_POLICY.maxTimeoutMs);
+  assert.equal(p1CappedAbort, null, "p1 已达 170s 仍不应被 90s cold_start_failover 误杀");
+  cappedClock.pool.detachCall(p1Held.request);
+  finish(cappedClock.pool, p1Held);
+
+  // 2. pending 非空（有待派发任务）时，即使 p2 当前 inFlight=0 也不触发 cold_start_failover
+  const queuedClock = fixture(t, [preset("p1"), preset("p2")], { mode: "loop" });
+  queuedClock.pool.stages.stage1.enqueue([row(1), row(2)]);
+  const q1 = queuedClock.pool.take();
+  assert.equal(queuedClock.pool.snapshot().pending, 1);
+  assert.equal(queuedClock.pool.computeTimeout(q1.request).reason, "default");
+  finish(queuedClock.pool, q1);
+
+  // 3. 同行都在忙（inFlight > 0，即使未打满 quota=3）且 pending 为空，推进 90s 双方均不被中止
+  const busyPeersClock = fixture(t, [preset("p1", { concurrency: 3 }), preset("p2", { concurrency: 3 })], { mode: "loop" });
+  busyPeersClock.pool.stages.stage1.enqueue([row(1), row(2)]);
+  const bp1 = busyPeersClock.pool.take();
+  const bp2 = busyPeersClock.pool.take();
+  let abortA = null;
+  let abortB = null;
+  busyPeersClock.pool.attachCall(bp1.request, { startedAt: 10000, abort: (meta) => { abortA = meta; } });
+  busyPeersClock.pool.attachCall(bp2.request, { startedAt: 10000, abort: (meta) => { abortB = meta; } });
+  busyPeersClock.advance(TIMEOUT_SCHEDULING_POLICY.coldStartFailoverMs + 10000);
+  assert.equal(abortA, null);
+  assert.equal(abortB, null);
+  busyPeersClock.pool.detachCall(bp1.request);
+  busyPeersClock.pool.detachCall(bp2.request);
+  finish(busyPeersClock.pool, bp1);
+  finish(busyPeersClock.pool, bp2);
+
+  // 4. 自身已有 >=2 次 >=90s 慢样本，或空闲同行仅有 1 次 >=90s 慢样本，均不触发 90s cold_start_failover
+  const selfSlowClock = fixture(t, [preset("p1"), preset("p2", { stages: ["stage3"] })], { mode: "loop" });
+  for (let i = 1; i <= 2; i += 1) {
+    selfSlowClock.pool.stages.stage1.enqueue(row(i));
+    const req = selfSlowClock.pool.take();
+    selfSlowClock.advance(100000);
+    finish(selfSlowClock.pool, req);
+  }
+  selfSlowClock.pool.stages.stage3.enqueue([stageItem(3), stageItem(4)]);
+  const takeA = selfSlowClock.pool.take();
+  const takeB = selfSlowClock.pool.take();
+  const slowSelf3 = takeA.item.presetId === "p1" ? takeA : takeB;
+  const holdP2 = takeA.item.presetId === "p2" ? takeA : takeB;
+  assert.equal(slowSelf3.item.presetId, "p1");
+  selfSlowClock.pool.stages.stage3.feedback(holdP2.request, { kind: "success", stopped: true });
+  selfSlowClock.pool.stages.stage3.release(holdP2.request, { stopped: true });
+  assert.equal(selfSlowClock.pool.computeTimeout(slowSelf3.request).reason, "default");
+  finish(selfSlowClock.pool, slowSelf3);
+
+  const peerOneSlowClock = fixture(t, [preset("p1"), preset("p2")], { mode: "loop" });
+  peerOneSlowClock.pool.stages.stage1.enqueue([row(1), row(2)]);
+  const pa = peerOneSlowClock.pool.take();
+  const pb = peerOneSlowClock.pool.take();
+  const oneP2 = pa.item.presetId === "p2" ? pa : pb;
+  const oneP1 = pa.item.presetId === "p1" ? pa : pb;
+  peerOneSlowClock.advance(95000);
+  finish(peerOneSlowClock.pool, oneP2); // p2 只有 1 次样本但 >= 90s
+  assert.equal(peerOneSlowClock.pool.computeTimeout(oneP1.request).reason, "default");
+  finish(peerOneSlowClock.pool, oneP1);
+
+  // 5. 同步过渡期推迟复核：updatePresets 新加空闲 p2 时已有 p1 请求满 100s，同步调用期间不立即抢杀；
+  //    10ms 内 p2 若领走新任务则不中止，若仍空闲则定时器 tick 触发 cold_start_failover
+  const deferBusyClock = fixture(t, [preset("p1")], { mode: "loop" });
+  deferBusyClock.pool.stages.stage1.enqueue(row(1));
+  const dr1 = deferBusyClock.pool.take();
+  let deferredAbort1 = null;
+  deferBusyClock.pool.attachCall(dr1.request, { startedAt: 10000, abort: (meta) => { deferredAbort1 = meta; } });
+  deferBusyClock.advance(100000);
+  deferBusyClock.pool.updatePresets([preset("p1"), preset("p2")]);
+  assert.equal(deferredAbort1, null, "同步状态更新期间不得立即抢杀");
+  deferBusyClock.pool.stages.stage1.enqueue(row(2));
+  const dr2 = deferBusyClock.pool.take();
+  assert.equal(dr2.item.presetId, "p2");
+  deferBusyClock.advance(15);
+  assert.equal(deferredAbort1, null, "p2 在 10ms 窗口内已接活，推迟复核后不应误杀 p1");
+  deferBusyClock.pool.detachCall(dr1.request);
+  finish(deferBusyClock.pool, dr1);
+  finish(deferBusyClock.pool, dr2);
+
+  const deferIdleClock = fixture(t, [preset("p1")], { mode: "loop" });
+  deferIdleClock.pool.stages.stage1.enqueue(row(1));
+  const ir1 = deferIdleClock.pool.take();
+  let deferredAbort2 = null;
+  deferIdleClock.pool.attachCall(ir1.request, { startedAt: 10000, abort: (meta) => { deferredAbort2 = meta; } });
+  deferIdleClock.advance(100000);
+  deferIdleClock.pool.updatePresets([preset("p1"), preset("p2")]);
+  assert.equal(deferredAbort2, null, "同步 updatePresets 当下不立即中止");
+  deferIdleClock.advance(10);
+  assert.ok(deferredAbort2, "10ms 复核时 p2 仍完全空闲无待办，应触发冷启动切换");
+  assert.equal(deferredAbort2.reason, "cold_start_failover");
+  deferIdleClock.pool.detachCall(ir1.request);
+  finish(deferIdleClock.pool, ir1);
+
+  // 6. 按空闲同行配额受控切换：p1 有 3 条请求同时满 90s，空闲同行 p2 配额为 1，单次看门狗仅切走 1 条
+  const quotaCap2 = fixture(t, [preset("p1", { concurrency: 3 }), preset("p2", { concurrency: 1 })], { mode: "loop" });
+  quotaCap2.pool.stages.stage1.enqueue([row(1), row(2), row(3), row(4)]);
+  const firstFour = [quotaCap2.pool.take(), quotaCap2.pool.take(), quotaCap2.pool.take(), quotaCap2.pool.take()];
+  const p2Hold = firstFour.find((r) => r.item.presetId === "p2");
+  const p1Three = firstFour.filter((r) => r.item.presetId === "p1");
+  assert.equal(p1Three.length, 3);
+  assert.ok(p2Hold);
+  const abortedRows = [];
+  for (const r of p1Three) {
+    quotaCap2.pool.attachCall(r.request, {
+      startedAt: 10000,
+      abort: (meta) => { abortedRows.push(meta.rowIndex); },
+    });
+  }
+  quotaCap2.pool.detachCall(p2Hold.request);
+  quotaCap2.pool.stages.stage1.feedback(p2Hold.request, { kind: "success", stopped: true });
+  quotaCap2.pool.stages.stage1.release(p2Hold.request, { stopped: true });
+  // 此时 p2 完全空闲且 quota=1、0 样本，pending 为空，p1 上有 3 条请求等待
+  quotaCap2.advance(TIMEOUT_SCHEDULING_POLICY.coldStartFailoverMs);
+  assert.equal(abortedRows.length, 1, "空闲同行配额仅 1，单次看门狗只应切走 1 条在途请求");
+  for (const r of p1Three) {
+    quotaCap2.pool.detachCall(r.request);
+    finish(quotaCap2.pool, r);
+  }
+});

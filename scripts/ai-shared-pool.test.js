@@ -573,3 +573,80 @@ test("运行中通过 resetPresetIds 手动恢复已停用预设，立即接手�
     releaseBlocker();
   }
 });
+
+test("循环池：全池慢模型并发爆发与队列推进不触发冷启动误杀", async (t) => {
+  const previousScale = process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+  process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = "0.002"; // coldStartFailoverMs=180ms, maxTimeoutMs=600ms
+  t.after(() => {
+    if (previousScale === undefined) delete process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+    else process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = previousScale;
+  });
+
+  const scenario = await fixture(t, {
+    rowsCount: 8, mode: "loop", presets: ["slow-a", "slow-b"],
+    respond: async (call) => {
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      if (call.stage === "stage1") {
+        return { content: { semanticSame: true, needsEdit: false, decision: "keep", summary: "含义一致", score: 100 } };
+      }
+    },
+  });
+  for (const preset of scenario.config.presetPool) preset.concurrency = 3;
+
+  await startProofread(scenario.config);
+  await until(() => !clientStatus().running, "等待全池慢模型并发完成");
+  const done = clientStatus();
+  assert.equal(done.poolState, "completed");
+  assert.equal(done.results.length, 8);
+  assert.equal(done.stageMetrics.stage1Errors, 0);
+  assert.doesNotMatch(done.logs.join("\n"), /本地超时切换|\[超时调度\]/);
+});
+
+test("循环池：快预设中途致命停用后，已发出的慢预设请求动态放宽且不被静态锁死超时误杀", async (t) => {
+  const previousScale = process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+  process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = "0.002"; // peerLoopFloorMs=90ms, maxTimeoutMs=600ms
+  t.after(() => {
+    if (previousScale === undefined) delete process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE;
+    else process.env.TRANSCOMPARATOR_POOL_TIMEOUT_SCALE = previousScale;
+  });
+
+  let fastCalls = 0;
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  let slowRow3Started = false;
+  let fastTripped = false;
+  const scenario = await fixture(t, {
+    rowsCount: 4, mode: "loop", presets: ["fast", "slow"],
+    respond: async (call) => {
+      if (call.input.model === "fast") {
+        fastCalls += 1;
+        if (fastCalls <= 2) {
+          return { content: { semanticSame: true, needsEdit: false, decision: "keep", summary: "含义一致", score: 100 } };
+        }
+        // 等 slow 在已有快基线期间发出去之后，fast 才返回 401 致命停用
+        await gate;
+        fastTripped = true;
+        return { status: 401, error: "invalid api key" };
+      }
+      // slow 领走一条（发包瞬间存在 fast 90ms 基线），等 fast 停用后再耗时 220ms 返回
+      slowRow3Started = true;
+      releaseGate();
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      return { content: { semanticSame: true, needsEdit: false, decision: "keep", summary: "含义一致", score: 100 } };
+    },
+  });
+
+  try {
+    await startProofread(scenario.config);
+    await until(() => !clientStatus().running, "等待快预设停用后慢预设动态放宽完成");
+    const done = clientStatus();
+    assert.equal(slowRow3Started, true);
+    assert.equal(fastTripped, true);
+    assert.equal(done.poolState, "completed");
+    assert.equal(done.results.length, 4);
+    assert.equal(done.stageMetrics.stage1Errors, 0);
+    assert.doesNotMatch(done.logs.join("\n"), /本地自适应超时|\[超时调度\]/);
+  } finally {
+    releaseGate();
+  }
+});
