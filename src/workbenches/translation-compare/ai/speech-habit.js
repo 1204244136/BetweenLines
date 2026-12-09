@@ -202,7 +202,11 @@ function loadSpeechTables(files = []) {
 }
 
 function speechTableSummary(tables) {
-  return `说话习惯：${tables.files.length} 张表 / ${tables.entries.length} 条`;
+  const fileCount = Array.isArray(tables?.files) ? tables.files.length : 0;
+  const entryCount = Array.isArray(tables?.entries)
+    ? tables.entries.length
+    : (Number.isFinite(Number(tables?.entries)) ? Number(tables.entries) : 0);
+  return `说话习惯：${fileCount} 张表 / ${entryCount} 条`;
 }
 
 /**

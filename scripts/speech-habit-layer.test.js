@@ -17,6 +17,7 @@ const {
   groupRowsByChapter,
   loadSpeechTables,
   speechHabitBlockForRow,
+  speechTableSummary,
   volumeKeyFromFiles,
 } = require("../src/workbenches/translation-compare/ai/speech-habit");
 
@@ -88,11 +89,13 @@ test("运行期复用的上下文与现算结果完全一致", () => {
 
   const context = contextFromLayerEntry(match.entry);
   assert.equal(context.source, "snapshot");
+  assert.equal(speechTableSummary(context.tables), "说话习惯：1 张表 / 2 条");
   assert.equal(context.activatedChapters, 2);
   assert.deepEqual(context.activatedCharacters.sort(), ["乙川次郎", "甲野一郎"]);
 
   // 现算路径
   const tables = loadSpeechTables([file]);
+  assert.equal(speechTableSummary(tables), "说话习惯：1 张表 / 2 条");
   const volume = volumeKeyFromFiles({});
   for (const group of groupRowsByChapter(rows)) {
     const detected = detectCharacters({ rows: group.rows, tables, volume });
