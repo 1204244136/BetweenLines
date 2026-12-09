@@ -165,3 +165,37 @@ test("管道投影有变化时继续更新，并在独立预设布局变化时�
   assert.equal(ui.run("poolFlowUpdates.length"), 2, "优先级输入显示不改变管道状态投影");
   assert.ok(ui.run("poolFlowLayouts") > 0, "控制项展开可能改变源端口位置，必须通知布局层");
 });
+
+test("已停用预设显示恢复按钮并发出 resetPresetIds，半开状态展示探测恢复中", async () => {
+  const ui = await workbench();
+  const presetNode = () => ui.element("aiPoolPresets").children.find((node) => node.dataset.presetId === "p1");
+  assert.equal(presetNode()._poolControls.recover.hidden, true, "正常运行时恢复按钮隐藏");
+
+  // 切换至 half-open 探测状态
+  const probing = poolStatus();
+  probing.poolRuntime.presets[0].breakerState = "half-open";
+  probing.poolRuntime.presets[0].inFlight = 0;
+  probing.presetPipelines.stage1[0].breakerState = "half-open";
+  probing.presetPipelines.stage1[0].inFlight = 0;
+  probing.presetPipelines.stage2[0].inFlight = 0;
+  ui.run(`renderAiStatus(${JSON.stringify(probing)})`);
+  assert.equal(presetNode()._poolControls.recover.hidden, true);
+  assert.match(presetNode()._poolControls.runtime.title, /探测恢复中/);
+  assert.equal(connections(ui)[0].state, "探测恢复中");
+
+  // 切换至永久停用状态，恢复按钮显示并可点击发送 resetPresetIds
+  const tripped = poolStatus();
+  tripped.poolRuntime.presets[0].breakerTripped = true;
+  tripped.poolRuntime.presets[0].breakerTripKind = "fatal-request";
+  tripped.poolRuntime.presets[0].inFlight = 0;
+  ui.run(`renderAiStatus(${JSON.stringify(tripped)})`);
+  assert.equal(presetNode()._poolControls.recover.hidden, false);
+  assert.match(presetNode()._poolControls.runtime.title, /已停用（认证\/额度错误）/);
+
+  await presetNode()._poolControls.recover.dispatch("click");
+  await ui.settle();
+  const updatePost = ui.posts.find((post) => post.url === "/api/ai-proofread/presets");
+  assert.ok(updatePost);
+  assert.deepEqual(updatePost.body.resetPresetIds, ["p1"]);
+  assert.match(ui.element("aiPoolSyncStatus").textContent, /已恢复选定预设/);
+});

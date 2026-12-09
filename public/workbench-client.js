@@ -127,6 +127,7 @@
     let poolFlowGraph = null;
     let poolFlowProjection = "";
     let poolSyncVersion = 0;
+    const pendingPoolResetIds = new Set();
 
     function normalizePoolSelection(item) {
       const presetId = String(item?.presetId || "");
@@ -255,6 +256,15 @@
             choices.append(group);
             return { checkbox, priority };
           });
+          const recover = document.createElement("button");
+          recover.type = "button";
+          recover.className = "btn btn--subtle btn--xs ai-pool-preset-recover";
+          recover.textContent = "恢复";
+          recover.hidden = true;
+          recover.addEventListener("click", () => {
+            void syncRunningPoolPresets({ resetPresetIds: [item.presetId] });
+          });
+          choices.append(recover);
           const remove = document.createElement("button");
           remove.type = "button";
           remove.className = "btn btn--subtle btn--xs";
@@ -267,7 +277,7 @@
           actions.className = "ai-pool-preset-actions";
           actions.append(remove, runtime);
           node.append(identity, choices, actions);
-          node._poolControls = { name, runtime, stages, remove };
+          node._poolControls = { name, runtime, stages, remove, recover };
         }
         const controls = node._poolControls;
         const preset = presetTools.getPreset(localStorage, item.presetId);
@@ -275,6 +285,7 @@
         layoutChanged = setProperty(controls.name, "textContent", label) || layoutChanged;
         setLiveHoverTitle(controls.name, label);
         setAttribute(controls.remove, "aria-label", "从池中移除" + label);
+        setAttribute(controls.recover, "aria-label", "恢复已停用预设" + label);
         controls.stages.forEach(({ checkbox, priority }, index) => {
           setProperty(checkbox, "checked", item.stages.includes(poolStages[index]));
           setAttribute(checkbox, "aria-label", label + "允许阶段" + (index + 1));
@@ -285,12 +296,21 @@
         });
         const poolLive = currentAiRunning && poolRuntimeMatchesPage;
         const runtime = poolLive && latestPoolRuntime?.presets?.find((entry) => entry.presetId === item.presetId);
+        const showRecover = Boolean(poolLive && runtime?.breakerTripped);
+        layoutChanged = setProperty(controls.recover, "hidden", !showRecover) || layoutChanged;
         const wait = runtime ? pipelineWaitState("all", runtime) : null;
+        const trippedLabel = runtime?.breakerTripped
+          ? (runtime.breakerTripKind === "fatal-request" ? " · 已停用（认证/额度错误）" : " · 已停用")
+          : "";
+        const probingLabel = !runtime?.breakerTripped && runtime?.breakerState === "half-open" ? " · 探测恢复中" : "";
+        const waitLabel = wait
+          ? " · " + wait.text + (runtime.recoveryCycles > 0 && runtime.recoveryCycle > 0
+            ? "（第 " + runtime.recoveryCycle + "/" + runtime.recoveryCycles + " 轮恢复探测）" : "")
+          : "";
         const summary = runtime ? "运行 " + (Number(runtime.inFlight) || 0) + " · 共享配额 " + (Number(runtime.quota) || 0)
           + " / 上限 " + (runtime.configuredConcurrency || preset?.concurrency || AI_CONCURRENCY_DEFAULT)
           + " · 排队 " + (Number(runtime.pending) || 0)
-          + (runtime.breakerTripped ? " · 已停用" : "") + (runtime.topped ? " · 触顶" : "")
-          + (wait ? " · " + wait.text : "")
+          + trippedLabel + probingLabel + (runtime.topped ? " · 触顶" : "") + waitLabel
           : "共享并发上限 " + (preset?.concurrency || AI_CONCURRENCY_DEFAULT)
             + (item.stages.length ? "" : " · 未分配阶段");
         const total = runtime ? Math.max(0, Number(runtime.inFlight) || 0) : poolLive ? "—" : 0;
@@ -319,7 +339,7 @@
       if (aiIds.poolCount) setProperty(aiIds.poolCount, "textContent", String(sharedPoolSelections.length));
       updatePoolFlowGraph(layoutChanged);
       if (aiIds.poolModeHint) setProperty(aiIds.poolModeHint, "textContent", aiIds.poolMode?.value === "loop"
-        ? "循环：自动续跑可重试异常并衔接下游；拒答行换预设。没有可用路线或重试耗尽时暂停并保留异常。重试可能重复计费。"
+        ? "循环：自动续跑可重试异常并衔接下游，非致命熔断冷却后自动探测恢复；拒答行换预设。重试可能重复计费。"
         : "常规：从已有进度继续，三个阶段自动接力；本轮异常保留，结束后可再次启动。");
     }
 
@@ -339,6 +359,7 @@
           const state = count > 0 ? (stopping ? "停止中" : "运行中") : count === null ? "状态未获取"
             : !preset ? "预设已失效" : live && (pipeline?.breakerTripped || runtime?.breakerTripped) ? "已停用"
             : live && stopping ? "停止中" : live && wait ? wait.text
+            : live && (pipeline?.breakerState === "half-open" || runtime?.breakerState === "half-open") ? "探测恢复中"
             : live && Number(pipeline?.pending) > 0 ? "排队中" : "空闲";
           return { key: item.presetId + ":" + stage, presetId: item.presetId, stage,
             label: preset ? presetTools.presetLabel(preset) : item.presetId,
@@ -368,22 +389,33 @@
       if (layoutChanged) poolFlowGraph.schedule();
     }
 
-    function syncRunningPoolPresets() {
+    function syncRunningPoolPresets(options = {}) {
       if (!poolRunCanUpdate) return Promise.resolve();
+      for (const id of Array.isArray(options?.resetPresetIds) ? options.resetPresetIds : []) {
+        const cleanId = String(id || "").trim();
+        if (cleanId) pendingPoolResetIds.add(cleanId);
+      }
       const runId = aiResultReception.snapshot().runId;
       const version = ++poolSyncVersion;
-      const payload = { stage: "all", poolEnabled: true, runId,
-        projectKey: pageMeta.projectKey, rowsSignature: pageMeta.rowsSignature, presets: poolPresetsFor(),
-        poolPriorityEnabled: Boolean(aiIds.poolPriority?.checked) };
       poolSyncQueue = poolSyncQueue.then(async () => {
         if (!poolRunCanUpdate || aiResultReception.snapshot().runId !== runId || version !== poolSyncVersion) return;
+        const resetPresetIds = [...pendingPoolResetIds];
+        pendingPoolResetIds.clear();
+        const payload = { stage: "all", poolEnabled: true, runId,
+          projectKey: pageMeta.projectKey, rowsSignature: pageMeta.rowsSignature, presets: poolPresetsFor(),
+          poolPriorityEnabled: Boolean(aiIds.poolPriority?.checked),
+          ...(resetPresetIds.length ? { resetPresetIds } : {}) };
         try {
           const response = await apiFetch("/api/ai-proofread/presets", {
             method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
           });
           const data = await response.json();
           if (!response.ok || !data.ok || data.rejected) throw new Error(data.error || "没有可用的预设");
-          if (version === poolSyncVersion && aiResultReception.snapshot().runId === runId && aiIds.poolSyncStatus) aiIds.poolSyncStatus.textContent = "池配置已同步，已发出的请求继续完成。";
+          if (version === poolSyncVersion && aiResultReception.snapshot().runId === runId && aiIds.poolSyncStatus) {
+            aiIds.poolSyncStatus.textContent = resetPresetIds.length
+              ? "已恢复选定预设，重新参与派发。"
+              : "池配置已同步，已发出的请求继续完成。";
+          }
         } catch (error) {
           if (version !== poolSyncVersion || aiResultReception.snapshot().runId !== runId) return;
           const message = "本地配置已保存，当前运行未应用本次改动：" + error.message;
@@ -5105,7 +5137,10 @@
     function renderAiStatus(ai) {
       if (!ai) return;
       const receipt = aiResultReception.begin(ai);
-      if (receipt.runChanged || !receipt.sameScope) liveHoverTitleScope += 1;
+      if (receipt.runChanged || !receipt.sameScope) {
+        liveHoverTitleScope += 1;
+        pendingPoolResetIds.clear();
+      }
       currentAiRunning = Boolean(ai.running);
       poolRuntimeMatchesPage = receipt.sameScope && !receipt.cleared && ai.poolEnabled === true;
       const isRunning = currentAiRunning;

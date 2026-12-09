@@ -1937,6 +1937,7 @@ details[open] > summary .details-toggle::before {
 }
 .ai-pool-flow-board .ai-pool-stage-choices { width: 100%; grid-column: 1; }
 .ai-pool-flow-board .ai-pool-stage-choice { flex-wrap: wrap; }
+.ai-pool-preset-recover { height: 20px; padding: 0 6px; font-size: 11px; flex: 0 0 auto; }
 .ai-pool-flow-board .ai-pool-preset-actions > button { flex: 0 0 auto; height: 22px; }
 .ai-pool-flow-board .ai-stage-cards {
   grid-column: 3;
