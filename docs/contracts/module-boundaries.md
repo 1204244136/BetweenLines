@@ -61,6 +61,7 @@ Pandoc 与内置 spine 路径共用 ingest 正文准入，说话人构建也使�
 | `notes-persistence.js` | 翻译备注会话镜像的保存基线、冲突/失败状态、保存 timer 与显式清空时序；页面同时读取磁盘提交状态，排队不等于落盘 |
 | `ai-result-reception.js` | 注入翻译页面的 AI 结果接收状态与请求追赶；不持有备注、预筛集合或 DOM，HTTP 与页面应用由调用方适配 |
 | `ai/proofread-defaults.js`、`ai/decision-score.js` | AI 默认配置与纯评分规则 |
+| `ai/target-script.js` | 校验修订文本中的假名，供服务端与翻译页面共用。渲染器只注入无外部依赖的纯函数 |
 | `ai/proofread-results.js` | 独占翻译 AI 结果集合、修订交付及落盘生命周期；不接收可变任务状态或计算阶段指标 |
 | `ai/result-store.js` | AI 结果文件的身份校验、原子读写与项目清理；不管理内存修订或落盘时机 |
 | `ai/stage-dispatch.js` | 翻译阶段内的待办、预设热更新、请求归属、通道反馈、计数与定时器；不处理领域结果或裁决整体终止 |

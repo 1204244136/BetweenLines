@@ -2199,7 +2199,7 @@
         let stepProgressionHtml = "";
 
         if (hasStepProgression) {
-          // 防呆校验：若 s1Rev 包含日文假名，或初审意图为删除/增译且 s1Rev 恰为被指出待删除的缺陷短语，不能作为初审改案展示
+          // 过滤混入的日文和原本要删除的短语。
           const isDeleteWord = Boolean(
             s1Rev &&
             noteData?.stage1 &&
@@ -2210,7 +2210,7 @@
              (s1Rev.length <= 12 && noteData.stage1.includes(s1Rev)) ||
              targetText.includes(s1Rev))
           );
-          const hasKana = Boolean(s1Rev && /[\u3040-\u309F\u30A0-\u30FF]/.test(s1Rev));
+          const hasKana = hasSourceKana(s1Rev);
           const p1 = (isDeleteWord || hasKana) ? "" : s1Rev;
           const p1IsPartial = isPartialProposal(p1, targetText, item?.note);
 
@@ -2472,7 +2472,7 @@
             || data.stage2.text.match(/(?:建议(?:为)?|应为|修正为)[‘“「](.*?)[’”」]/);
           if (legacyGkMatch && legacyGkMatch[1]?.trim()) {
             const cand = legacyGkMatch[1].trim();
-            if (!/[\u3040-\u309F\u30A0-\u30FF]/.test(cand)) {
+            if (!hasSourceKana(cand)) {
               data.stage1Revision = cand;
             }
           }
@@ -2484,7 +2484,7 @@
             const gkMatch = data.stage1.match(/(?:建议(?:改为|改写为|为)?|处理为|改为|修正为|译为)[：:‘“「](.*?)[’”」]/);
             if (gkMatch && gkMatch[1]?.trim()) {
               const cand = gkMatch[1].trim();
-              if (!/[\u3040-\u309F\u30A0-\u30FF]/.test(cand)) {
+              if (!hasSourceKana(cand)) {
                 data.stage1Revision = cand;
               }
             }
@@ -2493,7 +2493,7 @@
       }
 
       // 防呆清洗：无论 stage1Revision 来自何处（显式行或历史推断），
-      // 若初审意图是指出删除/增译，而 stage1Revision 恰是被指出的待删除缺陷短语，或者包含日文假名，绝不能当作初审改案
+      // 待删除的缺陷短语和混入的日文都不能作为初审改案。
       if (data.stage1Revision) {
         const isDeleteWord = Boolean(
           data.stage1 &&
@@ -2503,7 +2503,7 @@
            data.stage1.includes("‘" + data.stage1Revision + "’") ||
            (data.stage1Revision.length <= 12 && data.stage1.includes(data.stage1Revision)))
         );
-        const hasKana = /[\u3040-\u309F\u30A0-\u30FF]/.test(data.stage1Revision);
+        const hasKana = hasSourceKana(data.stage1Revision);
         if (isDeleteWord || hasKana) {
           data.stage1Revision = "";
         }

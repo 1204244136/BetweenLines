@@ -18,6 +18,8 @@
  * 这样档案不需要跟着这里改；只有想省 token 的条目才声明 `features`。
  */
 
+const { stripInlineMarkup } = require("../../../core/text-helpers");
+
 // 注册表：档案条目只能声明这里列出的特征；声明了未注册的 id 时该条目按“常驻”处理并告警，
 // 避免一个笔误让某条规范永远不注入。
 const FEATURE_IDS = Object.freeze([
@@ -34,17 +36,22 @@ const FEATURE_IDS = Object.freeze([
   "directionalSymbol", // 通信标识符、箭头与方向标记（竖排/横排的旋转变体）
   "conjunction",   // 连接词独立成段与衔接
   "repeat",        // 重复字/符号、长串假名
-  "speechEffect",  // 拟声词、被打断、异口同声、断续
+  "speechEffect",  // 拟声词、异口同声、断续
+  "cutoff",        // 可能截断的句尾，是否有意中断由上下文判断
   "particle",      // 语气词与拟声词选词
   "numeric",       // 数字与单位、儿化音
+  "shape",         // 字形比喻
+  "jpAdverb",      // 有多种译法的日文副词
+  "jpExpression",  // 需分辨词义的日文词形和话题句式
   "fragment",      // 不完整片段（接续词/助词/标点收尾或缺少句末标点）
   "outOfScope",    // 目标列出现特典、后记、译注、制作信息等原文外内容
 ]);
 
 const KATAKANA_RUN = /[\u30a1-\u30f6\u30fc]{3,}/u;
 // 语气词/拟声词：原文侧常见写法（成品选词规则要用的那批）。
-const PARTICLE_WORDS = /チッ|ちっ|まあ|やれやれ|あら|おや|ふむ|へえ|はあ|こら|そら|ほら/u;
+const PARTICLE_WORDS = /チッ|ちっ|まあ|やれやれ|あら|おや|ふむ|へえ|はあ|こら|そら|ほら|やっ?ほ|やふー|ひゃっ?ほ|ぶ[っー]?ぶー|ブ[ッー]?ブー/u;
 const PARTICLE_TARGETS = /啧|呀嘞|啊啦|嘛|嘞/u;
+const NUMBER_OR_UNIT = /[0-9０-９〇零二两兩]|[一三四五六七八九十百千万億亿](?:[、.·]?[一二三四五六七八九十百千万億亿]|[年月日号]|世[紀纪])|キロ|メートル|センチ|グラム|千克|千米|公里|公斤|儿/u;
 const TERMINAL_PUNCTUATION = /[。！？…」』）)\]】]$/u;
 const FRAGMENT_ENDING = /(?:しかし|だが|でも|そして|また|つまり|ただし|だから|そこで|すると|ゆえに|なぜなら|けれども|けれど|けど|なお)[、,，]?\s*$/u;
 // 方向敏感的符号：竖排原文中的旋转形态与横排成品的旋转形态都算命中。
@@ -84,7 +91,7 @@ const RULES = {
   // 门槛取**两个**点：与规范化层（`punctuation.js` 的 `\.{2,}` → 「……」）保持同一口径，
   // 否则「..」这种写法进不了这一层，模型拿不到省略号规范，规范化层也不会去动它。
   ellipsis: ({ source, target }) =>
-    /。。。|\.{2,}|…|‥/u.test(`${source}\n${target}`),
+    /。。|\.{2,}|…|‥/u.test(`${source}\n${target}`),
   interrobang: ({ source, target }) =>
     /！？|？！|！\?|\?！|!\?|\?!/u.test(`${source}\n${target}`),
   quote: ({ source, target }) =>
@@ -110,9 +117,18 @@ const RULES = {
   repeat: ({ source, target }) => /(.)\1{2,}/u.test(`${source}\n${target}`) || KATAKANA_RUN.test(source),
   speechEffect: ({ source, target }) =>
     KATAKANA_RUN.test(source) || /「「/u.test(target) || /[A-Za-z]\s*$/u.test(target),
+  cutoff: ({ source, target, base = stripInlineMarkup(source) }) =>
+    /(?:[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]|[a-zA-Zａ-ｚＡ-Ｚ─―—…][」』）]*)\s*$/u.test(base)
+    || /[a-zA-Zａ-ｚＡ-Ｚ][」』）]*\s*$/u.test(target),
   particle: ({ source, target }) => PARTICLE_WORDS.test(source) || PARTICLE_TARGETS.test(target),
-  numeric: ({ source, target }) =>
-    /[0-9０-９]|キロ|メートル|センチ|グラム|千克|千米|公里|公斤|儿/u.test(`${source}\n${target}`),
+  numeric: ({ source, target, base = stripInlineMarkup(source) }) =>
+    NUMBER_OR_UNIT.test(base) || NUMBER_OR_UNIT.test(target),
+  shape: ({ source, target, base = stripInlineMarkup(source) }) =>
+    /[くコA-Za-zＡ-Ｚａ-ｚ]の?字/u.test(base)
+    || /[くコㄑㄈ匚]|[A-Za-zＡ-Ｚａ-ｚ]\s*字[形状]/u.test(target),
+  jpAdverb: ({ source, base = stripInlineMarkup(source) }) => /普通に|フツーに|それこそ|さすがに|流石に/u.test(base),
+  jpExpression: ({ source, base = stripInlineMarkup(source) }) =>
+    /複数|乱数|アンテナ|アナログ|炎上|質問|爆音|交互|息を吐|知り合い|知人|友達|友人|([\p{L}々ー]{1,32})[もは]\1で/u.test(base),
   // 片段口径只描述可观察的收尾形态：缺少句末标记或以接续词、逗号、助词性收束结尾。
   // 这是**保守命中**：完整但没有句末标点的行也会被算进来，宁可多注入也不误导模型把片段补成整句。
   fragment: ({ source, target }) => looksLikeFragment(source) || looksLikeFragment(target),
@@ -131,6 +147,8 @@ function detectRowFeatures({ source = "", target = "" } = {}) {
   const text = { source: String(source || ""), target: String(target || "") };
   // 兜底：两侧都没有文本（行数据缺失/统计口径外的调用）时不做裁剪，全部按命中处理。
   if (!text.source && !text.target) return new Set(FEATURE_IDS);
+  // 内联标签可能切开一个词，日文读音也不能当成正文里的词形。
+  text.base = stripInlineMarkup(text.source);
   const hit = new Set();
   for (const id of FEATURE_IDS) {
     try {

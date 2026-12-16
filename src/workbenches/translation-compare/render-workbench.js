@@ -14,6 +14,7 @@ const { createAiResultReception } = require("./ai-result-reception");
 const { createPresetTools } = require("./ai-presets");
 const { inferProtocolFromBaseUrl, normalizeConnectionConfig } = require("../../ai/connection-config");
 const { createStageNoteTools } = require("./ai/stage-note-state");
+const { hasSourceKana } = require("./ai/target-script");
 const { AI_CONCURRENCY_LIMITS: concurrencyLimits } = require("./ai/concurrency-limits");
 const { escapeHtml, safeJson } = require("../../core/text-helpers");
 const { resolveModelOptions, normalizeApiBaseUrl, restorableModelOptions, sanitizeModelMetadata } = require("./model-options");
@@ -554,6 +555,7 @@ function makeHtml(rows, selection, projectContext, speechHabits = null, termPref
     ${createNotesPersistence.toString()}
     ${createStageNoteTools.toString()}
     const { latestAiNotePart, stageNoteState, splitAiNoteParts, splitNoteFields } = createStageNoteTools();
+    ${hasSourceKana.toString()}
     ${normalizeGrade.toString()}
     // 异常分类：与服务端同一份规则（ai/error-kinds.js），页面只负责把分类结果渲染成悬停明细。
     const AI_ERROR_KIND_ORDER = ${safeJson(AI_ERROR_KIND_ORDER)};

@@ -36,6 +36,7 @@ const {
   volumeKeyFromFiles,
 } = require("./speech-habit");
 const { rowSignature, sameProjectSnapshot } = require("../../../core/project-context");
+const { stripInlineMarkup } = require("../../../core/text-helpers");
 const { toPathList } = require("../layer-sources");
 const { resolveProjectArtifact, readProjectSelection } = require("../../../storage/project-store");
 const {
@@ -75,6 +76,7 @@ const { detectRowFeatures } = require("./row-features");
 const { detectRowEntities, entityGateReport } = require("./name-entities");
 const { normalizeTargetPunctuation, restoreTerminalPunctuation } = require("./punctuation");
 const { formatFixDetail, formatFixNote, guardRowFormat } = require("./format-guard");
+const { hasSourceKana } = require("./target-script");
 const { webLookupBlock, webLookupEntries, webLookupNote, webLookupSites } = require("./web-lookup");
 const {
   DEFAULT_LOW_SCORE_PENALTY,
@@ -2962,7 +2964,7 @@ function guardFinalDecision(stageResult, config) {
   // 标点规范化（确定性工序）
   decision = normalizeDecisionPunctuation(decision, row, config, targetText);
   // 输出侧兜底（最后一关）
-  const guarded = guardTargetScript(decision, targetText);
+  const guarded = guardTargetScript(decision, targetText, stripInlineMarkup(row.jp));
   if (guarded !== decision) {
     status.scriptLeaks += 1;
     pushLog(`第 ${row.index} 行：修改结果混入原文（日文）文字，已作废，${decision.stage === "arbiter" ? "保留原译，不修改" : "等待终审裁决"}。`);
@@ -3676,20 +3678,14 @@ function applyFormatGuard(decision, row, config, targetText) {
  *    当成了可复制文本。而备注里的「修改结果：」会被人工直接写回成品，等于把日文写进中文成品，
  * 所以这里必须有一道确定性闸门（提示词侧的同名约束写在 proofread-contract 的通用规则里）。
  *
- * 判据很窄（两条同时成立才拦）：目标列当前行**本来不含假名**（含则说明该列有刻意的假名写法，
- * 例如作品里允许的片假名口癖，不拦），而 revisedText 含假名。summary 里的原文引用不受影响——
- * 它只进备注，不进成品。
+ * 原译中已有的假名口癖仍可保留。形状词不算口癖，不能据此放过其他假名。
  */
-const SOURCE_SCRIPT_PATTERN = /[\u3041-\u3096\u309d-\u309f\u30a1-\u30f6\u30fc]/u;
-
-function hasTargetScriptLeak(revisedText, targetText) {
-  const revised = String(revisedText || "");
-  if (!revised || !SOURCE_SCRIPT_PATTERN.test(revised)) return false;
-  return !SOURCE_SCRIPT_PATTERN.test(String(targetText || ""));
+function hasTargetScriptLeak(revisedText, targetText, sourceText = "") {
+  return hasSourceKana(revisedText, sourceText) && !hasSourceKana(targetText);
 }
 
-function guardTargetScript(decision, targetText) {
-  if (!decision || !hasTargetScriptLeak(decision.revisedText, targetText)) return decision;
+function guardTargetScript(decision, targetText, sourceText) {
+  if (!decision || !hasTargetScriptLeak(decision.revisedText, targetText, sourceText)) return decision;
   return {
     ...decision,
     revisedText: "",
@@ -4369,6 +4365,7 @@ function decisionToResult(row, decision, targetLabel, counterpartLabel, targetKe
   const multiStageLines = hasStageTraces
     ? formatArbitrationNoteLines({
         gatekeeperDecision: decision,
+        sourceText: stripInlineMarkup(row.jp),
         stylistReview: decision.stylistReview,
         arbitration: decision.arbitration,
       })

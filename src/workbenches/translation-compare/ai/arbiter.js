@@ -15,6 +15,7 @@
 
 const { normalizeArbitrationResult } = require("./stage-results");
 const { inspectStylistDrift } = require("./pipeline-butler");
+const { hasSourceKana } = require("./target-script");
 
 /**
  * Evaluates whether Stage 3 Arbitration must be triggered for a row.
@@ -224,6 +225,7 @@ function applyArbitrationDecision({
  */
 function formatArbitrationNoteLines({
   gatekeeperDecision = {},
+  sourceText,
   stylistReview = {},
   arbitration = {},
 }) {
@@ -242,7 +244,7 @@ function formatArbitrationNoteLines({
      gkSummary.includes(`‘${gkText}’`) ||
      (gkText.length <= 12 && gkSummary.includes(gkText)))
   );
-  const hasKana = /[\u3040-\u309F\u30A0-\u30FF]/.test(gkText);
+  const hasKana = hasSourceKana(gkText, sourceText);
   const isVoided = Boolean(
     gatekeeperDecision.formatVoid ||
     (gkSummary && (

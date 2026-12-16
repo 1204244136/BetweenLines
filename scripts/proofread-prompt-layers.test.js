@@ -77,8 +77,12 @@ const FEATURE_SAMPLES = {
   conjunction: { source: "しかし、", target: "然而——" },
   repeat: { source: "あああ、そうか。", target: "啊啊啊，是吗。" },
   speechEffect: { source: "ドキドキした。", target: "心跳不已。" },
+  cutoff: { source: "「お願いしｍ", target: "「拜托l" },
   particle: { source: "まあ、いいか。", target: "嘛，算了吧。" },
   numeric: { source: "3キロ先だ。", target: "在3千米外。" },
+  shape: { source: "くの字に曲がる。", target: "折成弓形。" },
+  jpAdverb: { source: "フツーに歩いた。", target: "照常走了。" },
+  jpExpression: { source: "彼女は彼女で忙しい。", target: "她也有自己的事要忙。" },
   fragment: { source: "しかし、", target: "但是。" },
   outOfScope: { source: "本文。", target: "本文。\n\n特典附录。" },
 };
@@ -105,7 +109,7 @@ const PAIR_PUNCT_MARKER = "内侧的句末点号按 B 的中文规范定位置";
 // 以及「标记内只是词/短语时句末点号落在外侧是常规写法」：这两条与「引号用途」共用 quote 特征注入。
 const QUOTE_EVIDENCE_MARKER = "A 无引号不得判 B「误加引号」";
 const PAIR_PUNCT_SCOPE_MARKER = "标记内只是半句话、一个词、短语或拟声";
-// 注音条目同样补了一句证据边界：只能评价 B 里实际出现的注音。
+// 误加注音必须看 B 实有标记，术语漏注另核原文依据。
 const RUBY_EVIDENCE_MARKER = "判断只能针对 B 里实际出现的注音";
 // 标点写法既约束判断也约束**改写**：真实回归是模型在 revisedText 里把「……」打成「......」，
 // 而旧规范只写成“判 B 的缺陷”，模型便不拿它约束自己写出的文本。
@@ -132,8 +136,12 @@ const ROW_LINE_MARKERS = {
   conjunction: "连接词独立成段",
   repeat: "重复出现的字或符号",
   speechEffect: "拟声词后的「と」不译",
+  cutoff: "半角小写拼音声母",
   particle: "语气词与拟声词按中文语境选词",
   numeric: "小数用阿拉伯数字",
+  shape: "形状描写按 A 实际字形",
+  jpAdverb: "普通に／フツーに",
+  jpExpression: "AもAで／AはAで",
 };
 
 test("注册特征与实现一一对应，且每个特征都有可达的样例行", () => {
@@ -181,6 +189,77 @@ test("按行裁剪：只在当前行命中特征时才注入对应的特化规�
   assert.equal(withRuby.includes(ROW_LINE_MARKERS.ruby), true);
   assert.equal(withRuby.includes(ROW_LINE_MARKERS.emphasis), false, "命中 ruby 不该连带注入傍点规范");
   assert.ok(withRuby.length > trimmed.length, "命中特征后提示词应当变长");
+});
+
+function rowSystem(jp, cn, profileId = "novel") {
+  return buildMessages(payload({
+    row: { index: 1, jp, cn }, targetText: cn, counterpartText: jp,
+  }), { proofreadMode: "bilingual", profileId })[0].content;
+}
+
+test("正文按语境核对人称、敬语、呼应与推荐词形，不依赖表格或特定角色命中", () => {
+  for (const profile of ["novel", "demo"]) {
+    const text = rowSystem("彼は黙った。", "他沉默了。", profile);
+    assert.match(text, /主宾语、授受方向.*只补上下文已确立的主体/);
+    assert.match(text, /第三人称限定视角下.*直接独白/);
+    assert.match(text, /逐字引述.*近义转述.*外语词义问答/);
+    assert.match(text, /同姓先辨人.*敬体与常体.*尊敬语与谦让语.*反讽.*わたくし.*俺.*仅凭词形不判错/);
+    assert.match(text, /似的.*类似地铁.*似地.*噼里啪啦/);
+    assert.match(text, /定食屋译定食店.*セット才译套餐/);
+    assert.doesNotMatch(text, /同卷实际出场|普通に／フツーに|半角小写拼音声母|四位年份|達人按三层/);
+    assert.equal(text.includes("本系列正文采用第三人称限定视角"), profile === "demo");
+  }
+});
+
+test("日文措辞、汉字数字和截断句尾通过实际发包路径命中，不把读音当作基文", () => {
+  for (const source of ["普通に。", "それこそ。", "流石に。", "さすがに。", "<b>フツー</b>に。"]) {
+    const text = rowSystem(source, "如此。");
+    assert.match(text, /普通に.*动作状态.*达标程度.*客观承认.*排除隐情.*条件推演/);
+    assert.match(text, /それこそ。.*甚至——.*正因如此.*さすがに.*不愧是/);
+  }
+  for (const source of ["複数。", "アンテナ。", "アナログ。", "炎上。", "彼女も彼女で。", "乱数。"]) {
+    assert.match(rowSystem(source, "如此。"), /複数.*随机数.*手机信号.*アナログ.*指针式.*炎上.*舆论/);
+  }
+  const ruby = rowSystem("<ruby>例<rt>アナログ</rt></ruby>。", "例。");
+  assert.doesNotMatch(ruby, /手机信号/);
+  assert.match(ruby, /只包专名.*一一对应.*代词或合并指代除外.*双义咒语/);
+  for (const [jp, cn] of [["一二月。", "一、二月。"], ["一六〇二年。", "一六零二年。"], ["二組。", "二组。"], ["三月。", "三月。"]]) {
+    const text = rowSystem(jp, cn);
+    assert.match(text, /无顿号为确数.*约数.*量词.*两.*序数/);
+    assert.match(text, /四位年份占位用〇.*时长.*半角阿拉伯数字/);
+    assert.doesNotMatch(text, /用零〇充当数字|招呼语（やっほー/);
+  }
+  for (const source of ["「そうだｒ", "（今開けま", "声が途切れ", "「忘れたｋ」", "「待っ───」"]) {
+    const text = rowSystem(source, "「等一下……」");
+    assert.match(text, /不补后引号.*半角小写拼音声母.*不带韵母.*假名或汉字.*直接停在汉字.*照留/);
+    assert.doesNotMatch(text, /话被打断处用拉丁字母代替尾音/);
+  }
+  assert.match(rowSystem("やっほー。", "嗨。"), /招呼语（やっほー/);
+  assert.match(rowSystem("「彼の手紙。", "「他的信。"), /首段开引、末段闭引/);
+  assert.match(rowSystem("例。", "例㊟。"), /释词注紧跟.*不据此改动注标/);
+});
+
+test("作品取值按现象与专名注入，旧页面的通用禁假名提示不会覆盖形状例外", () => {
+  const examples = [
+    ["コの字の壁。", "围墙。", /くの字写く字形.*く字状.*コの字写コ字形.*ㄑ、ㄈ、匚/],
+    ["<b>警備員</b>。", "警卫。", /加粗段无法携带注音.*术语按带注音/],
+    ["警備員。", "警卫。", /警備員须核对原文注音.*Anti-Skill.*裸写/],
+    ["達人。", "达人。", /達人按三层裁定/],
+    ["旧シリーズ。", "旧系列。", /卷次用「旧」加汉字数字/],
+  ];
+  for (const [jp, cn, expected] of examples) {
+    assert.match(rowSystem(jp, cn, "demo"), expected);
+    assert.doesNotMatch(rowSystem(jp, cn, "novel"), expected);
+    assert.doesNotMatch(rowSystem("本文。", "正文。", "demo"), expected);
+  }
+  for (const mode of ["bilingual", "trilingual"]) {
+    const { source, target } = FEATURE_SAMPLES.shape;
+    const args = { mode, profileId: "demo", rowFeatures: detectRowFeatures({ source, target }), sourceText: source, targetText: target };
+    const old = proofreadPromptFor(mode, "demo").system.replace("（档案明确允许且原文有据的形状符除外）", "");
+    const current = buildProofreadSystemPrompt(args);
+    assert.match(current, /原文有据的形状符除外/);
+    assert.equal(buildProofreadSystemPrompt({ ...args, customSystem: old }), current);
+  }
 });
 
 test("通用侧的三条可判定规则也按行注入：片段、noteref 与原文外内容", () => {
@@ -357,7 +436,7 @@ test("方向敏感的通信标识：竖排「∨」转横排「＞」不算擅�
   assert.equal(proofreadPromptFor("bilingual", "novel").system.includes(ROW_LINE_MARKERS.directionalSymbol), true);
 });
 
-test("注音规范只评价 B 里实际出现的注音：不得凭 A 里普通词的假名读音指控 B 保留注音", () => {
+test("误加注音只评价 B 已有标记，普通词读音不能作为漏注依据", () => {
   const hit = detectRowFeatures(FEATURE_SAMPLES.ruby);
   const system = buildProofreadSystemPrompt({ mode: "bilingual", profileId: "novel", rowFeatures: hit });
   assert.equal(system.includes(RUBY_EVIDENCE_MARKER), true);

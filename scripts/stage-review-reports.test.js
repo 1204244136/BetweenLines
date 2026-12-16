@@ -282,6 +282,29 @@ test("自动备注解析：parseAutomatedNote 提取各阶段改案并支持旧�
   assert.equal(parsedLegacy.stage2Revision, "彼时，甲野一郎尚未踏入小镇。");
 });
 
+test("初审形状词可在阶段备注与差异中回看，旧格式推断仍过滤其余假名", () => {
+  const row = { index: 1, jp: "コの字を描く。", cn: "呈凹形。", signature: "shape" };
+  const ui = createWorkbench(undefined, { rows: [row] });
+  const note = [
+    "[AI校对]",
+    "是否需要修改：是",
+    "Gatekeeper初审：保留原文的形状。",
+    "初审改案：呈コ字形。",
+    "Stylist复审[采纳]：同意初审。",
+    "修改结果：呈コ字形。",
+  ].join("\n");
+  const parse = (value) => ui.run(`parseAutomatedNote(${JSON.stringify(value)})`).stage1Revision;
+  assert.equal(parse(note), "呈コ字形。");
+  assert.equal(parse(note.replace("初审改案：呈コ字形。", "初审改案：呈コ字形です。")), "");
+  const legacy = note.replace("初审改案：呈コ字形。\n", "");
+  assert.equal(parse(legacy.replace("同意初审。", "初审建议为「弯成く字形。」")), "弯成く字形。");
+  assert.equal(parse(legacy.replace("保留原文的形状。", "建议改为「弯成く字状。」")), "弯成く字状。");
+  assert.equal(parse(legacy.replace("同意初审。", "初审建议为「コの字。」")), "");
+  const item = { note, revisionText: "呈コ字形。" };
+  const diff = ui.run(`renderDiffBlock(allRows[0], ${JSON.stringify(item)})`);
+  assert.match(diff, /复审采纳初审方案，无进一步文字调整/);
+});
+
 test("改动演进可视化：renderNoteSummary 与 renderDiffBlock 渲染分步对比与版本切换器", async () => {
   const ui = createWorkbench(undefined, {
     rows: [

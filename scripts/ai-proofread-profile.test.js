@@ -217,11 +217,8 @@ test("仓库自带的示范档案展示作品专有档案的写法", () => {
   // 作品相关的具体内容只集中在示范档案里，通用档案不出现。
   assert.doesNotMatch(proofreadPromptFor("bilingual", "novel").profileSystem, /某魔法的禁书目录/);
   assert.match(demoPrompt, /某魔法的禁书目录/);
-  // 示范档案只为一个「离开那个名字就无从谈起的专有规则」开 `characters` 例外：茵蒂克丝的科技盲学舌
-  // （上游 index-X `docs/translation-spec.md` 五.9，取值见该档案的「本作品专有事实」）。普通角色规则走
-  // 控制台挂载的外部说话习惯表，不得再为口癖一类条目开实体条目；实体闸门本身的覆盖由
-  // 探针档案负责（proofread-prompt-layers.test.js）。
-  assert.deepEqual(profileEntities(demo).map((entity) => entity.id), ["茵蒂克丝"]);
+  // 专名与作品特有的写法按实体命中。普通角色口癖仍由外部说话习惯表提供。
+  assert.deepEqual(profileEntities(demo).map((entity) => entity.id), ["警備員", "旧約", "達人", "茵蒂克丝"]);
   const builtInDemo = require("../src/workbenches/translation-compare/ai/profiles/demo");
   assert.equal(Object.hasOwn(builtInDemo, "speechTables"), false);
   assert.equal(Object.hasOwn(builtInDemo, "entries"), false);

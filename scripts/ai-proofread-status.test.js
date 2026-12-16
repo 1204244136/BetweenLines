@@ -12,6 +12,7 @@ process.env.TRANSCOMPARATOR_DATA_DIR = dataDir;
 const {
   clearProofreadCache,
   clientStatus,
+  finalizeRowResult,
   findInferredSubjectContext,
   findSpeechMergeContext,
   guardTargetScript,
@@ -1202,6 +1203,38 @@ test("目标列本来就有刻意的假名写法时不拦；纯目标列语言�
   assert.equal(guarded.needsContext, true);
   assert.equal(guarded.better, "unclear");
   assert.match(guarded.summary, /混入了原文（日文）文字/);
+});
+
+test("输出语言护栏按当前行原文核对形状词，合规改案保留在初审轨迹与修改结果中", () => {
+  for (const [jp, revisedText, allowed] of [
+    ["<b>く</b>の字に曲がった。", "弯成了く字形。", true],
+    ["くの字状に曲がった。", "弯成了く字状。", true],
+    ["コの字を描く。", "呈<b>コ</b>字形。", true],
+    ["Ｕ字に曲がった。", "弯成了コ字形。", false],
+    ["コの字を描く。", "呈く字形。", false],
+    ["くの字に曲がった。", "弯成了く字状。", false],
+    ["<ruby>折角<rt>くの字</rt></ruby>。", "弯成了く字形。", false],
+    ["くの字に曲がった。", "弯成了く字形です。", false],
+  ]) {
+    const row = { index: 1, jp, cn: "弯了起来。" };
+    const result = finalizeRowResult({
+      row, targetKey: "cn", targetText: row.cn,
+      decision: { needsEdit: true, better: "neither", revisedText, stage1RevisedText: revisedText },
+    }, { proofreadMode: "bilingual" });
+    assert.equal(result.note.includes("初审改案：" + revisedText), allowed, jp);
+    assert.equal(result.note.includes("修改结果：" + revisedText), allowed, jp);
+    assert.equal(result.note.includes("混入了原文（日文）文字"), !allowed, jp);
+  }
+});
+
+test("原译的形状词不能放过其他假名，形状词也不能充当日文注文", () => {
+  for (const shape of ["く字形", "く字状", "コ字形"]) {
+    assert.equal(hasTargetScriptLeak("弯成" + shape + "。", "弯了。"), true);
+    assert.equal(hasTargetScriptLeak("多出かな。", "呈" + shape + "。"), true);
+    assert.equal(hasTargetScriptLeak("<ruby>转角<rt>" + shape + "</rt></ruby>", "转角。"), true);
+  }
+  assert.equal(hasTargetScriptLeak("「コ」字形", "凹形。", "コの字"), true);
+  assert.equal(hasTargetScriptLeak("コ字状", "凹形。", "コの字"), true);
 });
 
 test("isModelRefusalError 准确识别各类内容安全拒答并排除普通请求错误", () => {

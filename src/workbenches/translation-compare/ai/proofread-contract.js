@@ -66,6 +66,7 @@ const modeMarkers = Object.freeze({
 
 // 通用侧只放与作品、语言阶段无关的任务契约。字段默认值、档位定义、needsContext 口径都只在这里写一次：
 // modeSchemas 负责“键名 + 取值”，本数组负责“怎么判断”，两边不再互相复述。
+const shapeException = "（档案明确允许且原文有据的形状符除外）";
 const sharedInstructions = [
   "你是严谨的翻译校对助手，辅助人工；按“原文边界→语义完整性→语言质量”内部判断，不输出推理，不把偏好当错误。证据优先级：原文人物、数字、否定、时态、因果动作 > 目标列完整准确 > 术语语体一致 > 局部措辞；无法证明的不猜。",
   // 通用侧只写“怎么判断”，字段取值（键名 + 枚举）在 modeSchemas 里声明一次：
@@ -79,7 +80,7 @@ const sharedInstructions = [
   "revisedText 只能是**一整行文本**：不得含换行、空行或 <br> 等标记——一个行就是一个成品段落，段落结构由目标列当前行给定（目标列本身是多段时按同等段数输出、空行分隔，不增删段落）。原文那一侧的分行、空行、行首缩进都是版式事实，不是译文缺陷，不得据此改写段落结构。",
   // 输出语言只写这一层：修订结果进的是目标列成品，混进原文文字就是成品缺陷，不是措辞问题。
   // 解析层还有一道确定性护栏（ai-proofread 的目标列语言护栏），两条一起才挡得住“照抄日文读音”。
-  "revisedText 只能是目标列语言的文字：不得出现原文词汇或假名；原文注音需保留时必须用目标列注音写法（稿件 |基文[注文]、成品 <ruby>基文<rt>注文</rt></ruby>），注文用目标列语言；拿不准注音宁可不加，也不得照抄原文读音——summary 为说明依据引用原文不受此限，revisedText 一律不行。",
+  `revisedText 只能是目标列语言的文字：不得出现原文词汇或假名${shapeException}；原文注音需保留时必须用目标列注音写法（稿件 |基文[注文]、成品 <ruby>基文<rt>注文</rt></ruby>），注文用目标列语言；拿不准注音宁可不加，也不得照抄原文读音——summary 为说明依据引用原文不受此限，revisedText 一律不行。`,
   { text: "任一侧是不完整片段（以接续词、助词、标点结尾，缺少谓语，或明显只是上下句的一半）时：不得据该片段的句读、标点收尾或语气判定 needsEdit；若片段范围内两侧对应、差异只是断句位置或片段长度，判定 semanticSame=true、needsEdit=false；若无法判断语义对应，返回 needsContext=true；确实需要修改时，revisedText 仍须限制在该片段范围内，不得补全成完整句或改写上下句。", features: ["fragment"] },
   { text: "形如 <a ... epub:type=\"noteref\" ...><sup>㊟</sup></a> 的内容是 EPUB 注释标记，不属于正文语义；不得因其标签、属性、数量或位置差异判定翻译问题。", features: ["noteref"] },
   { text: "目标列中原文没有的特典、后记、译注、制作信息等不是翻译缺陷：不得据此判定 needsEdit=true，也不得在 revisedText 中删除、改写或补写这类内容；原文是准入边界。", features: ["outOfScope"] },
@@ -459,7 +460,8 @@ function buildProofreadSystemPromptParts({
   const legacyDefault = stripSpeechHabitBlock(stripNoterefConstraint(stripProfileBlock(stripJsonContract(
     withJsonOnly(promptSections(contract.body, noterefConstraint), contract.outputSchema, { includeKeys: false }),
   ))));
-  const isDefaultPrompt = !custom || custom === contract.body || custom === defaultCustom || custom === legacyDefault;
+  const isDefaultPrompt = !custom || custom === contract.body || [defaultCustom, legacyDefault]
+    .some((text) => custom === text || custom === text.replace(shapeException, ""));
   const cacheablePrefix = isDefaultPrompt ? parts.cacheablePrefix : withJsonOnly(promptSections(
       custom,
       custom.includes(modeMarkers[contract.mode]) ? "" : contract.modeSystem,
