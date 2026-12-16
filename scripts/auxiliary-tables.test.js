@@ -15,7 +15,7 @@ const { createProjectContext } = require("./project-context");
 const { createProjectStaging, projectArtifacts, publishProject, activateProject, readProjectSelection } = require("./project-store");
 const { startPrefilter, startProofread, clientStatus, clearProofreadCache } = require("./ai-proofread");
 const { buildTermLayer } = require("../src/workbenches/translation-compare/term-layer");
-const { buildSpeechHabitLayer } = require("../src/workbenches/translation-compare/speech-habit-layer");
+const { LAYER_VERSION: SPEECH_LAYER_VERSION, buildSpeechHabitLayer } = require("../src/workbenches/translation-compare/speech-habit-layer");
 const { loadSpeechTables } = require("../src/workbenches/translation-compare/ai/speech-habit");
 const { rebuildCompareHtmlFromSnapshot } = require("./build-compare");
 const { createConsole } = require("./setup-console-fixture");
@@ -161,15 +161,28 @@ test("生成后的 AI、预筛和状态只用项目表，空选择不被请求�
 });
 
 test("旧版表层应用布局时按项目选择重算，保留空选择且不将表路径注入页面", () => {
-  for (const selected of [[], [terms]]) {
+  for (const [termTables, speechTables] of [[[], [habits]], [[terms], []]]) {
     const snapshot = fs.mkdtempSync(path.join(dir, "layout-"));
-    fs.writeFileSync(path.join(snapshot, "input-selection.json"), JSON.stringify(selection({ termTables: selected })), "utf8");
-    fs.writeFileSync(path.join(snapshot, "translation-compare.json"), JSON.stringify({ rows, termPrefilter: { version: 0, byProfile: { obsolete: { files: ["old.csv"] } } } }), "utf8");
-    rebuildCompareHtmlFromSnapshot(snapshot);
+    const saved = selection({ termTables, speechTables });
+    const project = createProjectContext(saved, rows);
+    const obsolete = { version: 0, byProfile: { obsolete: { files: ["old.csv"] } } };
+    fs.writeFileSync(path.join(snapshot, "input-selection.json"), JSON.stringify(saved), "utf8");
+    fs.writeFileSync(path.join(snapshot, "translation-compare.json"), JSON.stringify({
+      project, rows, termPrefilter: obsolete, speechHabits: obsolete,
+    }), "utf8");
+    rebuildCompareHtmlFromSnapshot(snapshot, {
+      profiles: [{ id: "unit", name: "测试", termTables: [terms], speechTables: [habits] }],
+    });
     const data = JSON.parse(fs.readFileSync(path.join(snapshot, "translation-compare.json"), "utf8"));
-    assert.equal(Object.keys(data.termPrefilter.byProfile).length > 0, selected.length > 0);
+    assert.deepEqual(data.rows, rows);
+    assert.deepEqual(data.project, project);
+    assert.equal(Object.keys(data.termPrefilter.byProfile).length > 0, termTables.length > 0);
+    assert.equal(data.speechHabits.version, SPEECH_LAYER_VERSION);
+    assert.deepEqual(Object.keys(data.speechHabits.byProfile), speechTables.length ? ["unit"] : []);
     const html = fs.readFileSync(path.join(snapshot, "translation-compare.html"), "utf8");
+    assert.equal(html.includes("old.csv"), false);
     assert.equal(html.includes(JSON.stringify(terms).slice(1, -1)), false);
+    assert.equal(html.includes(JSON.stringify(habits).slice(1, -1)), false);
   }
 });
 

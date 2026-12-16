@@ -5,6 +5,7 @@ const path = require("node:path");
 const test = require("node:test");
 
 const {
+  LAYER_VERSION,
   buildSpeechHabitLayer,
   contextFromLayerEntry,
   speechHabitLayerFor,
@@ -15,6 +16,7 @@ const {
   detectCharacters,
   findHabitMisses,
   groupRowsByChapter,
+  habitCandidatesForRow,
   loadSpeechTables,
   speechHabitBlockForRow,
   speechTableSummary,
@@ -64,7 +66,7 @@ test("构建期层记录章级命中、疑似流失行与表指纹", () => {
   assert.deepEqual(entry.summary.activatedCharacters.sort(), ["乙川次郎", "甲野一郎"]);
   // 第 1 行原文 オレ 未译出、第 2 行 ですの 未译出 → 两行疑似流失；第 3 行译出了「的说」。
   assert.deepEqual(entry.missIndexes, [1, 2]);
-  assert.match(entry.fingerprint, /^6\|habits\.csv:\d+:\d+#2$/);
+  assert.match(entry.fingerprint, new RegExp(`^${LAYER_VERSION}\\|habits\\.csv:\\d+:\\d+#2$`));
   // 落盘块进快照与页面：只留表文件名，本机完整路径不出现。
   assert.deepEqual(entry.files, ["habits.csv"]);
   assert.equal(JSON.stringify(layer).includes(tempDir), false, "落盘块不得出现本机完整路径");
@@ -137,6 +139,43 @@ test("X版 `-` 的不特殊处理状态随落盘层还原并逐字一致", () =>
     characters: detectCharacters({ rows, tables: liveTables }),
   });
   assert.equal(snapshot, live, "落盘块还原与现算必须产出逐字相同的不特殊处理规则");
+});
+
+test("说话规则型条目的备注与写法按章、按卷还原一致，旧指纹触发现算", () => {
+  const file = writeTable("rules.csv", [
+    "角色,口癖,类型,X版,备注,裁定状态",
+    "甲野一郎,【不适用】,句式,【已处理】,说话逐字停顿,规则型",
+    "甲野一郎,【不适用】,称谓,老师,限于导师,规则型",
+  ].join("\n"));
+  const rows = fixtureRows();
+  for (const scope of ["chapter", "volume"]) {
+    const layer = buildSpeechHabitLayer({ rows, profiles: [profile(file, scope)] });
+    const entry = layer.byProfile.unit;
+    const context = contextFromLayerEntry(entry);
+    const cached = context.blocks.get("正文").characters_raw;
+    const live = detectCharacters({ rows, tables: loadSpeechTables([file]) });
+    const block = (characters) => speechHabitBlockForRow({ chapter: "正文", row: rows[0], characters });
+    assert.equal(block(cached), block(live));
+    assert.match(block(cached), /说话逐字停顿[\s\S]*本项目写作「老师」；备注：限于导师/);
+    assert.deepEqual(cached.map(({ entry }) => entry.expectedWritings), [[], []]);
+    assert.deepEqual(entry.missIndexes, []);
+    entry.fingerprint = entry.fingerprint.replace(/^\d+\|/, "6|");
+    assert.equal(speechHabitLayerFor(layer, "unit", { files: [file] }).stale, true);
+  }
+});
+
+test("仅命中名字片段时，按卷快照与现算均保留说话人线索且不启用固定写法", () => {
+  const file = writeTable("weak.csv", "角色,口癖,类型,项目写法\n甲野·一郎,オレ,第一人称,本大爷");
+  const row = { index: 1, chapter: "正文", jp: "「オレは行く」", cn: "一郎说要去。" };
+  const rows = [row, { ...row, index: 2 }, { ...row, index: 3 }];
+  const layer = buildSpeechHabitLayer({ rows, profiles: [profile(file, "volume")] });
+  const cached = contextFromLayerEntry(layer.byProfile.unit).blocks.get("正文");
+  const live = detectCharacters({ rows, tables: loadSpeechTables([file]) });
+  const candidates = (characters) => habitCandidatesForRow({ row, characters });
+  assert.deepEqual(candidates(cached.characters_raw), candidates(live));
+  assert.equal(candidates(live)[0].mode, "weak");
+  assert.deepEqual(cached.characters, []);
+  assert.equal(cached.block, "");
 });
 
 test("行级收窄：角色规则只进到提到他、或出现他口癖的那些行", () => {
@@ -296,7 +335,7 @@ test("从快照重建页面时沿用落盘的说话习惯层", () => {
 
   const rebuilt = rebuildCompareHtmlFromSnapshot(dir);
   const html = fs.readFileSync(rebuilt.htmlFile, "utf8");
-  assert.match(html, /"speechHabits":\{"version":6/);
+  assert.match(html, new RegExp(`"speechHabits":\\{"version":${LAYER_VERSION}`));
   assert.match(html, /"missIndexes":\[1,2\]/);
   // 页面嵌的也是文件名：分享页面不会带出本机目录结构。
   assert.match(html, /"files":\["habits\.csv"\]/);

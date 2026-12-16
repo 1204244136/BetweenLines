@@ -19,6 +19,7 @@ const {
   loadSpeechTables,
   normalizeSpeechEntry,
   speakerCheckBlock,
+  speechHabitBlockForRow,
   summarizeChapters,
   volumeHabitBlock,
   volumeKey,
@@ -111,6 +112,68 @@ test("旧表头只用于读取兼容，角色规则与模型线索统一使用�
   }
 });
 
+test("状态记号不进入写法，规则型和未裁定条目不生成补回要求", () => {
+  const file = path.join(tempDir, "speech-status.csv");
+  fs.writeFileSync(file, [
+    "角色,口癖,类型,小说首次出现,网翻,台版（转简中）,X版,备注,裁定状态",
+    "甲野一郎,【不适用】,句式,【未查到】,【无文本】,【无此卷】,【已处理】,逐字停顿,规则型",
+    "甲野一郎,【不适用】,称谓,S1_01,【已处理】,【未查到】,老师,只称呼导师,规则型",
+    "乙川次郎,オレ,第一人称,S1_01,【无此卷】,【无文本】,拟用自称,男性化自称,未裁定",
+    "丙山三郎,どす,方言腔调,S1_01,【已处理】,夸张拟音,【不处理】,语气轻快,已裁定",
+  ].join("\n"), "utf8");
+  const tables = loadSpeechTables([file]);
+  assert.deepEqual(tables.errors, []);
+  const [style, address, unruled, dialect] = tables.entries;
+  assert.equal(style.firstWork, "");
+  assert.equal(style.noSpecialHandling, false);
+  assert.deepEqual(style.versions, { x: "", net: "", tw: "" });
+  assert.equal(address.versions.x, "老师");
+  assert.equal(unruled.hasLiteralHabit, true);
+  assert.equal(dialect.noSpecialHandling, true);
+  for (const entry of tables.entries) {
+    assert.deepEqual(entry.expectedWritings, []);
+    assert.equal(isHabitDetectable(entry), false);
+  }
+  const characters = tables.entries.map((entry) => ({ entry, activated: true }));
+  const block = speechHabitBlockForRow({ chapter: "正篇", row: { cn: "甲野一郎开了口。" }, characters });
+  assert.match(block, /逐字停顿/);
+  assert.match(block, /本项目写作「老师」；备注：只称呼导师/);
+  assert.doesNotMatch(block, /乙川次郎|丙山三郎/);
+  const candidates = habitCandidatesForRow({ row: { jp: "「オレ」「どす」" }, characters });
+  assert.deepEqual(candidates.map((item) => item.mode), ["clue-only", "no-special"]);
+  const chapter = chapterHabitBlock({ chapter: "正篇", characters });
+  assert.match(chapter, /方言腔调.*不得采用所列其他写法.*夸张拟音.*按普通口语译出/);
+  assert.doesNotMatch(chapter + JSON.stringify(candidates), /拟用自称|【(?:未查到|无文本|无此卷|已处理|不处理|不适用)】/);
+});
+
+test("固定自称区分单复数和弱人名线索，只有同卷实际出场且容易误认才避用同形词", () => {
+  const entry = normalizeSpeechEntry({ 角色: "甲野一郎", 口癖: "俺様", 类型: "第一人称", 项目写法: "本大爷", 备注: "只用于自称" });
+  const characters = [{ entry, activated: true }];
+  for (const block of [chapterHabitBlock({ chapter: "正篇", characters }), volumeHabitBlock({ characters })]) {
+    assert.match(block, /普通同形词.*擅加.*增译/);
+    assert.match(block, /同卷实际出场.*仍易误认说话人.*调整易混的其他用法/);
+    assert.match(block, /不跨卷禁用.*不补人名或动作揭破悬念/);
+    assert.match(block, /同伴合指可译「我们」.*确指同类群体/);
+    assert.match(block, /本项目写作「本大爷」；备注：只用于自称/);
+  }
+  for (const suffix of ["達", "たち"]) {
+    const row = { jp: `「俺様${suffix}の番だ」`, cn: "「轮到我们了。」" };
+    const candidates = habitCandidatesForRow({ row, characters });
+    assert.equal(candidates[0].mode, "plural");
+    assert.equal(candidates[0].detectable, false);
+    assert.equal(candidates[0].expected, "");
+    assert.match(speakerCheckBlock({ candidates }), /只出现复数自称.*不得据此要求补回单数写法/);
+    assert.match(speechHabitBlockForRow({ row, characters }), /不机械给单数自称加「们」/);
+    assert.deepEqual(findHabitMisses({ source: row.jp, target: row.cn, characters }), []);
+    const mixed = { jp: `${row.jp}「俺様の番だ」` };
+    assert.equal(habitCandidatesForRow({ row: mixed, characters })[0].mode, "fixed");
+    assert.equal(findHabitMisses({ source: mixed.jp, target: row.cn, characters }).length, 1);
+  }
+  const weak = habitCandidatesForRow({ row: { jp: "「俺様の番だ」" }, characters: [{ entry, activated: false }] });
+  assert.equal(weak[0].detectable, false);
+  assert.match(speakerCheckBlock({ candidates: weak }), /仅命中名字片段.*不足以证明同卷出场/);
+});
+
 test("描述型习惯规则无需项目写法列，空白不等同于明确不处理", () => {
   const file = path.join(tempDir, "descriptive-habits.json");
   fs.writeFileSync(file, JSON.stringify([
@@ -151,7 +214,7 @@ test("说话习惯表按表头解析，并生成强/弱名字关键词", () => {
   assert.deepEqual(western.strong, ["凯兹·诺克莱本", "凯兹诺克莱本"]);
   assert.deepEqual(western.weak, ["凯兹", "诺克莱本"]);
 
-  assert.equal(describeHabit(loadFixture().entries[0]), "甲野一郎：第一人称 「オレ」 → 本项目写作「本大爷」；「俺」（其他写法，不要替换项目写法）");
+  assert.equal(describeHabit(loadFixture().entries[0]), "甲野一郎：第一人称 「オレ」 → 本项目写作「本大爷」；「俺」（其他写法，不要替换项目写法）；备注：男性化自称");
 });
 
 test("X版写 `-` 表示明确不作特殊处理，不得把网翻或台版当补回基准", () => {
@@ -208,7 +271,7 @@ test("X版为 `-` 时同时禁止网翻版与台版写法", () => {
   });
   assert.match(
     describeHabit(entry),
-    /不作特殊翻译处理，不得采用所列其他写法（其他版本「网翻测试值」；参考写法「台版测试值」）$/,
+    /不作特殊翻译处理，不得采用所列其他写法（其他版本「网翻测试值」；参考写法「台版测试值」）；备注：测试占位$/,
   );
 });
 

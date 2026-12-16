@@ -3,7 +3,7 @@ const path = require("path");
 const { loadParagraphs } = require("../../ingest/text-utils");
 const { resolveBuildOutputDir } = require("../../core/storage-layout");
 const { resolveInputSelection, activeLangs } = require("../../ingest/input-selection");
-const { buildSpeechHabitLayer } = require("./speech-habit-layer");
+const { LAYER_VERSION: SPEECH_LAYER_VERSION, buildSpeechHabitLayer } = require("./speech-habit-layer");
 const { TERM_LAYER_VERSION, buildTermLayer, describeTermLayerEntry } = require("./term-layer");
 const { createProjectContext } = require("../../core/project-context");
 const { publishProject } = require("../../storage/project-store");
@@ -138,29 +138,40 @@ function rebuildCompareHtmlFromSnapshot(snapshotDir, options = {}) {
   );
   const projectContext = compareData.project
     || createProjectContext({ ...selection, comparisonMode }, compareData.rows || []);
-  // 译名表层有版本语义：展示口径或命中口径升级后，旧快照里的术语对不能继续原样复用。
-  // 新项目按生成前选择重算（空数组也生效）；旧快照沿用档案来源与缺表兼容。
-  let termPrefilter = compareData.termPrefilter || null;
-  if ((termPrefilter?.version || 0) !== TERM_LAYER_VERSION && Array.isArray(compareData.rows) && compareData.rows.length) {
-    const rebuiltTerms = buildTermLayer({
-      rows: compareData.rows,
-      profiles: options.profiles || null,
-      envTables: String(process.env.TRANSCOMPARATOR_TERM_TABLES || "").split(/[;\n]/),
-      selectedTables: selection.termTables ?? null,
-      comparisonMode,
-    });
-    if (Object.hasOwn(selection, "termTables") || Object.keys(rebuiltTerms.byProfile || {}).length) {
-      termPrefilter = rebuiltTerms;
-      compareData.termPrefilter = rebuiltTerms;
-      fs.writeFileSync(jsonFile, JSON.stringify(compareData, null, 2), "utf8");
+  // 只在重渲染的副本上更新过期表层。显式空选择禁用表，未保存选择的旧项目缺表时保留原层。
+  if (Array.isArray(compareData.rows) && compareData.rows.length) {
+    const common = { rows: compareData.rows, profiles: options.profiles || null };
+    let updated = false;
+    if (compareData.termPrefilter?.version !== TERM_LAYER_VERSION) {
+      const terms = buildTermLayer({
+        ...common, comparisonMode,
+        envTables: String(process.env.TRANSCOMPARATOR_TERM_TABLES || "").split(/[;\n]/),
+        selectedTables: selection.termTables ?? null,
+      });
+      if (Object.hasOwn(selection, "termTables") || Object.keys(terms.byProfile).length) {
+        compareData.termPrefilter = terms;
+        updated = true;
+      }
     }
+    if (compareData.speechHabits?.version !== SPEECH_LAYER_VERSION) {
+      const habits = buildSpeechHabitLayer({
+        ...common, projectFiles: selection.files || compareData.files || {},
+        envTables: String(process.env.TRANSCOMPARATOR_SPEECH_TABLES || "").split(/[;\n]/),
+        selectedTables: selection.speechTables ?? null,
+      });
+      if (Object.hasOwn(selection, "speechTables") || Object.keys(habits.byProfile).length) {
+        compareData.speechHabits = habits;
+        updated = true;
+      }
+    }
+    if (updated) fs.writeFileSync(jsonFile, JSON.stringify(compareData, null, 2), "utf8");
   }
   const html = makeHtml(
     compareData.rows || [],
     { ...selection, comparisonMode, labels: selection.labels || compareData.labels || {} },
     projectContext,
     compareData.speechHabits || null,
-    termPrefilter,
+    compareData.termPrefilter || null,
     options.notesRecovery || null,
   );
   const htmlFile = path.join(dir, "translation-compare.html");

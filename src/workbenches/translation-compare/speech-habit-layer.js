@@ -29,8 +29,7 @@ const { listProfiles, resolveProfile } = require("./ai/proofread-contract");
 const { tableFilesForProfile, tableSourceCandidates } = require("./layer-sources");
 const { tableFileNames, tablesFingerprint } = require("../../core/table-fingerprint");
 
-// 6：识别全角作品号定界符，旧快照按当前输入重新计算卷级过滤。
-const LAYER_VERSION = 6;
+const LAYER_VERSION = 7;
 
 /**
  * 表指纹：文件状态 + 条目数，任一变化都视为过期。
@@ -60,7 +59,7 @@ function characterDescriptor(item, records = []) {
     versions,
     noSpecialHandling: Boolean(record.noSpecialHandling),
     // 只有实际登记的项目写法参与补回；`-` 是明确的不特殊处理，不做字面流失检测。
-    expectedWritings: versions.x ? [versions.x] : [],
+    expectedWritings: (record.habit || item.habit) && versions.x ? [versions.x] : [],
   };
 }
 
@@ -242,11 +241,11 @@ function contextFromLayerEntry(entry) {
   const volume = entry.volume ? { code: entry.volume } : null;
 
   if (entry.scope === "volume" && (entry.volumeCharacters || []).length) {
-    const activated = entry.volumeCharacters.filter((item) => item.activated);
-    const block = volumeHabitBlock({ volume, characters: activated.map(descriptorOf) });
-    const names = activatedCharacterNames(activated);
+    const characters = entry.volumeCharacters.map(descriptorOf);
+    const block = volumeHabitBlock({ volume, characters });
+    const names = activatedCharacterNames(characters);
     for (const chapter of entry.chapters || []) {
-      blocks.set(chapter.chapter, { block, volume, characters: names, characters_raw: activated.map(descriptorOf) });
+      blocks.set(chapter.chapter, { block, volume, characters: names, characters_raw: characters });
     }
   } else {
     for (const chapter of entry.chapters || []) {

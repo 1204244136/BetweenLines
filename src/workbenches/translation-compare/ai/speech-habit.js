@@ -11,7 +11,7 @@
  * - 类型：第一人称 / 句末语气词 / 句首语气词 / 接续词 / 谓语形式 / 句式 / 称谓 / 名词前缀 / 名词后缀 / 短句
  * - 项目写法：本项目（成品）的写法，是“补回”的唯一标准；`-` 或 `【不处理】` 表示本项目明确不作特殊处理
  * - 其他版本 / 参考写法：其他材料中的写法；固定写法条目用它提醒模型不要替换项目写法，
- *   明确不作特殊处理的条目用它提醒模型不要套用旧译法。`【未查到】` / `【不适用】` 与其他空值记号等价
+ *   明确不作特殊处理的条目用它提醒模型不要套用旧译法。状态记号不作为字面写法。
  * - 备注：说明
  * - 首次出现：该角色首次登场的卷号（如 S1_01），用于按卷过滤不可能出现的角色
  */
@@ -29,15 +29,15 @@ const COLUMN_CANDIDATES = {
   twVersion: ["台版（转简中）", "台版", "繁中", "参考写法", "reference"],
   memo: ["备注", "说明", "memo"],
   firstWork: ["小说首次出现", "首次出现", "登场", "初登场", "first_work"],
+  ruling: ["裁定状态"],
 };
 
-// index-X 的说话习惯表用带方括号的中文记号区分三种状态：【未查到】（没有对应写法）、
-// 【不适用】（该列与本行不相交）、【不处理】（有对照写法但决定不作特殊处理）。
-// 前两者等同空值，后者等同 `-`；不带方括号的旧写法继续识别，避免旧表失效。
+// 状态记号都不参与字面比对。只有明确的“不处理”会禁止套用其他版本的特殊写法。
 const EMPTY_VALUES = new Set([
   "", "-", "—", "－", "/", "无", "n/a", "na", "none",
   "未查到", "不适用", "不处理",
   "【未查到】", "【不适用】", "【不处理】",
+  "【已处理】", "【无此卷】", "【无文本】",
 ]);
 const NO_SPECIAL_MARKERS = new Set(["-", "—", "－", "不处理", "【不处理】"]);
 const NAME_SEPARATORS = /[·・\s]/;
@@ -125,28 +125,29 @@ function characterAliases(character) {
 function normalizeSpeechEntry(record) {
   const character = firstColumn(record, COLUMN_CANDIDATES.character);
   if (!character) return null;
-  const habit = cleanVersion(firstColumn(record, COLUMN_CANDIDATES.habit));
+  const ruling = firstColumn(record, COLUMN_CANDIDATES.ruling);
+  const habit = ruling === "规则型" ? "" : cleanVersion(firstColumn(record, COLUMN_CANDIDATES.habit));
   const xVersion = firstColumn(record, COLUMN_CANDIDATES.xVersion);
   const entry = {
     character,
     habit,
     type: firstColumn(record, COLUMN_CANDIDATES.type),
     versions: {
-      x: cleanVersion(xVersion),
+      x: ruling === "未裁定" ? "" : cleanVersion(xVersion),
       net: cleanVersion(firstColumn(record, COLUMN_CANDIDATES.netVersion)),
       tw: cleanVersion(firstColumn(record, COLUMN_CANDIDATES.twVersion)),
     },
     // `-` 是明确口径，不是空值/忽略；必须保留状态，才能把它作为硬规则注入提示词。
     noSpecialHandling: isNoSpecialMarker(xVersion),
     memo: firstColumn(record, COLUMN_CANDIDATES.memo),
-    firstWork: firstColumn(record, COLUMN_CANDIDATES.firstWork),
+    firstWork: cleanVersion(firstColumn(record, COLUMN_CANDIDATES.firstWork)),
   };
   entry.firstWorkKey = volumeKey(entry.firstWork);
   entry.aliases = characterAliases(character);
   // 只有实际登记的项目写法才能作为“特色流失”的判定基准。
   // `-` 表示明确不特殊处理，版本列只用于提示模型不要套用那些写法，不参与补回。
-  entry.expectedWritings = entry.versions.x ? [entry.versions.x] : [];
-  entry.hasLiteralHabit = Boolean(entry.habit) && !isPlaceholder(entry.habit);
+  entry.hasLiteralHabit = Boolean(habit);
+  entry.expectedWritings = habit && entry.versions.x ? [entry.versions.x] : [];
   return entry;
 }
 
@@ -282,7 +283,8 @@ function describeHabit(entry) {
       ? `不作特殊翻译处理，不得采用所列其他写法（${forbidden.join("；")}）`
       : "不作特殊翻译处理，不得套用其他版本的特殊写法");
   }
-  if (!writings.length && entry.memo) writings.push(`备注：${entry.memo}`);
+  if (entry.noSpecialHandling && entry.type === "方言腔调") writings.push("按普通口语译出");
+  if (entry.memo) writings.push(`备注：${entry.memo}`);
   return `${entry.character}：${head}${writings.length ? ` → ${writings.join("；")}` : ""}`;
 }
 
@@ -305,43 +307,32 @@ function activatedCharacterNames(items = []) {
   return names;
 }
 
-/**
- * 注入提示词的角色行：只保留系统真正会用它们做判断的条目。
- * `fixed` 用于补回特色，`no-special` 用于明确禁止套用旧版写法；
- * `locked` 用于中日同形的既有写法（如刻意使用的「XX力」），它不参与流失检测，
- * 但必须随角色一起注入，否则模型会把刻意保留的「问题力」当作错字或 OCR 瑕疵删掉。
- */
-function habitBlockLines(characters = []) {
-  return characters
-    .filter((item) => item.activated !== false && isHabitInjectable(item.entry))
-    .map((item) => `- ${describeHabit(item.entry)}`);
+// 备注可限定自称、称谓的适用对象。没有可字面比对的口癖时，仍可用它解释角色语气。
+function habitBlock(label, scope, characters) {
+  const entries = characters.filter((item) => item.activated !== false).map(entryOf)
+    .filter((entry) => entry.versions?.x || entry.noSpecialHandling || entry.memo);
+  if (!entries.length) return "";
+  return [
+    `【说话习惯（${label}）】${scope}按人名命中以下角色。口癖、自称、称谓与特殊句式是刻意特征，保留它们不算翻译腔、病句、错字或 OCR 瑕疵。`,
+    "按说话人、对象、原文用法和备注限定范围。确认固定口癖流失后，可给出补回特色的最小 revisedText，并在 summary 说明依据。备注、句式和“不作特殊翻译处理”的条目不作逐字补回依据。",
+    ...(entries.some((entry) => entry.type === "第一人称" || entry.type === "句式")
+      ? ["固定自称只约束对应的自称用法。遇到「達／たち」先辨明所指，与不同身份的同伴合指可译「我们」，不机械给单数自称加「们」。确指同类群体时按原意保留。"]
+      : []),
+    "区分固定口癖、其他感叹词和普通同形词，自称避免与专有术语混淆。只把确实擅加的口癖或语气当作增译。保留对应原文的固定写法。仅当该角色同卷实际出场，结合点名、动作、视点、称呼、对话轮次和引号仍易误认说话人时，才按语气调整易混的其他用法。其余场合保留自然表达，不跨卷禁用，不补人名或动作揭破悬念。",
+    ...entries.map((entry) => `- ${describeHabit(entry)}`),
+  ].join("\n");
 }
 
-/**
- * 章级提示块：只含本章“名字命中”的角色，作为“刻意特色”的判据注入提示词。
- */
 function chapterHabitBlock({ chapter, characters = [] } = {}) {
-  const lines = habitBlockLines(characters);
-  if (!lines.length) return "";
-  return [
-    `【说话习惯（本章）】本章「${chapter}」出现了以下角色（按人名命中判定）：角色口癖、第一人称、句尾语气词、称谓与特殊句式是刻意特征；保留它们不算翻译腔、病句、错字或 OCR 瑕疵，不得按“通顺中文”改写或建议删除，不要用其他版本或参考写法替换本项目写法。`,
-    "对已登记本项目写法的条目，原文有该角色的口癖而译文完全没有对应写法时，属于说话特色流失，可给补回特色的最小 revisedText，并在 summary 说明依据；标为“不作特殊翻译处理”的条目不适用这一步。译文多出原文没有的口癖或语气词按增译处理。先确认本行确是该角色在说话且原文有该表达，拿不准就转人工，不凭空加语气。",
-    ...lines,
-  ].join("\n");
+  return habitBlock("本章", `本章「${chapter}」`, characters);
 }
 
 /**
  * 卷级提示块：整卷命中人名的角色（章级没命中时的兜底，规则集更宽、token 更多）。
  */
 function volumeHabitBlock({ volume, characters = [] } = {}) {
-  const lines = habitBlockLines(characters);
-  if (!lines.length) return "";
   const label = volume?.code ? `本卷 ${volume.code}` : "本卷";
-  return [
-    `【说话习惯（${label}）】${label}出现了以下角色（按人名命中判定）：角色口癖、第一人称、句尾语气词、称谓与特殊句式是刻意特征；保留它们不算翻译腔、病句、错字或 OCR 瑕疵，不得按“通顺中文”改写或建议删除，不要用其他版本或参考写法替换本项目写法。`,
-    "对已登记本项目写法的条目，原文有该角色的口癖而译文完全没有对应写法时，属于说话特色流失，可给补回特色的最小 revisedText，并在 summary 说明依据；标为“不作特殊翻译处理”的条目不适用这一步。译文多出原文没有的口癖或语气词按增译处理。先确认本行确是该角色在说话且原文有该表达，拿不准就转人工，不凭空加语气。",
-    ...lines,
-  ].join("\n");
+  return habitBlock(label, label, characters);
 }
 
 /**
@@ -359,16 +350,18 @@ function habitCandidatesForRow({ row, characters = [] } = {}) {
     const entry = entryOf(item);
     if (!entry.hasLiteralHabit) continue;
     if (!hasHabitOccurrence(jp, entry)) continue;
-    const mode = habitRuleMode(entry);
+    let mode = habitRuleMode(entry);
+    if (item.activated === false) mode = "weak";
+    else if (mode === "fixed" && entry.type === "第一人称" && !hasHabitOccurrence(jp, entry, { singularOnly: true })) {
+      mode = "plural";
+    }
     const noSpecialHandling = mode === "no-special";
     candidates.push({
       character: entry.character,
       type: entry.type,
       habit: entry.habit,
-      expected: entry.versions.x || "",
-      // 处置方式随之带出，供 `speakerCheckBlock` 按**真实原因**分组说明“为什么只作线索”：
-      // 这一层不重新推一遍判据（口径只有 `habitRuleMode` 一处），`ai-proofread.js` 的 user 载荷
-      // 也不转述它——模型只需要事实（谁、什么类型、期望写法、可不可判流失）。
+      expected: mode === "plural" || mode === "weak" ? "" : entry.versions.x || "",
+      // 拼块按处置方式解释“为什么只作线索”，不在 user 载荷里重复规则。
       mode,
       noSpecialHandling,
       forbiddenWritings: noSpecialHandling
@@ -378,7 +371,7 @@ function habitCandidatesForRow({ row, characters = [] } = {}) {
         ].filter(Boolean)
         : [],
       confidence: item.activated === false ? "low" : "high",
-      detectable: isHabitDetectable(entry),
+      detectable: mode === "fixed",
     });
   }
   return candidates;
@@ -449,25 +442,19 @@ function isSameShapeWriting(entry) {
  * - locked：本项目写法与日文同形，不参与流失检测，但必须注入锁定写法；
  * - no-special：项目写法为 `-`，是明确的不特殊处理，必须注入反回改约束，但不做流失检测；
  * - clue-only：没有本项目写法，也只作为说话人线索；
- * - none：缺少字面口癖或类型不可靠，不进提示词。
+ * - none：没有可靠的字面判据，仍可按备注说明适用语境。
  *
- * 这个取值同时作为候选的 `mode`（`habitCandidatesForRow`）与 `speakerCheckBlock` 给线索候选分组
- * 说明“为什么只作线索”的唯一依据：判据只在这一处，拼块那侧不得再推一遍（否则两处必然漂移）。
+ * 行级候选另区分弱人名证据与纯复数用法。拼块时直接使用候选的 mode。
  */
 function habitRuleMode(entry) {
   if (!entry || !entry.hasLiteralHabit) return "none";
+  if (entry.noSpecialHandling) return "no-special";
   if (isSameShapeWriting(entry)) return "locked";
   if (!DETECTABLE_TYPES.has(entry.type)) return "none";
   if (String(entry.habit).length < 2) return "none";
-  if (entry.noSpecialHandling) return "no-special";
   if (!entry.versions?.x) return "clue-only";
   if (!(entry.expectedWritings || []).length) return "clue-only";
   return "fixed";
-}
-
-function isHabitInjectable(entry) {
-  const mode = habitRuleMode(entry);
-  return mode === "fixed" || mode === "locked" || mode === "no-special";
 }
 
 /**
@@ -500,7 +487,7 @@ function speechHabitBlockForRow({ chapter = "", row = null, characters = [], vol
  *
  * 候选按**能不能判译文遗漏**分三类：① 登记了本项目写法且类型可靠（`fixed`）→ 可按写法判特色流失
  * 并给最小补回；② 项目写法为 `-`（`no-special`）→ 注入“不得套用其他特殊写法”，但不判缺漏；③ 其余
- * （`locked` 同形锁定写法 / `clue-only` 未登记写法 / `none` 类型或长度不适合逐字比对）只说明
+ * （同形锁定、未登记、不能逐字比对、仅见复数或仅有弱人名证据）只说明
  * “这句可能是谁在说”，**不能**用来判译文遗漏——没有可比对的基准，模型只能凭感觉补一句，
  * 那是误报的源头。三类都保留，但要求分开处理。
  *
@@ -520,17 +507,20 @@ function speakerCheckBlock({ chapter, candidates = [] } = {}) {
   const unregistered = clueOnly.filter((candidate) => candidate.mode === "clue-only");
   const unreliable = clueOnly.filter((candidate) => candidate.mode === "none");
   const sameShape = clueOnly.filter((candidate) => candidate.mode === "locked");
-  const unattributed = clueOnly.filter((candidate) => !["clue-only", "none", "locked"].includes(candidate.mode));
+  const plurals = clueOnly.filter((candidate) => candidate.mode === "plural");
+  const weak = clueOnly.filter((candidate) => candidate.mode === "weak");
+  const unattributed = clueOnly.filter((candidate) => !["clue-only", "none", "locked", "plural", "weak"].includes(candidate.mode));
   const list = (items) => items.map((candidate) => `${candidate.character}「${candidate.habit}」`).join("、");
   const lines = [
-    `【说话人判断（本章）】本行原文出现了说话习惯特征，候选说话人：${names.join("、")}（本章/本卷出现过该角色）。`,
+    `【说话人判断（本章）】本行原文出现了说话习惯特征，候选说话人：${names.join("、")}。`,
     "先判断这一行到底是谁在说话，再据此处理：确认是某个候选角色时，按他的说话习惯判断译文是否流失了特色；确认不了或明显是别人时，不要以说话习惯为由判定缺陷，也不要按候选角色的口癖去改写。",
-    "译文多出原文没有的口癖或语气词按增译处理；只有当原文确有该习惯表达时才据此判断特色流失。",
     "判断结果填在 speaker 字段（填角色名；确认不了留空字符串）。",
   ];
   if (writable.length) {
-    lines.push(`可按本项目写法判断的口癖：${list(writable)}（只有译文完全没有该写法时才算说话特色流失，并按最小改动补回）。`);
+    lines.push(`可按本项目写法判断的口癖：${list(writable)}（先核对原文用法和适用范围，译文完全没有对应写法时才考虑特色流失）。`);
   }
+  if (plurals.length) lines.push(`只出现复数自称：${list(plurals)}，不得据此要求补回单数写法。`);
+  if (weak.length) lines.push(`仅命中名字片段：${list(weak)}，不足以证明同卷出场或判定特色流失。`);
   if (noSpecial.length) {
     const noSpecialList = noSpecial.map((candidate) => {
       const forbidden = candidate.forbiddenWritings || [];
@@ -582,7 +572,7 @@ function plainInlineText(text) {
  * - 其余类型（接续词 / 句首语气词 / 未分类）：前面不能是假名或汉字，避免落在更长的词中间。
  * 判定前先剥掉注音标记（`plainInlineText`），否则紧挨着的标签收尾符会被误当成词首。
  */
-function hasHabitOccurrence(text, entry) {
+function hasHabitOccurrence(text, entry, { singularOnly = false } = {}) {
   const habit = String(entry.habit || "");
   if (!habit) return false;
   const plain = plainInlineText(text);
@@ -595,6 +585,10 @@ function hasHabitOccurrence(text, entry) {
     from = at + 1;
     const before = plain[at - 1] || "";
     const after = plain[at + habit.length] || "";
+    if (entry.type === "第一人称" && (after === "達" || plain.startsWith("たち", at + habit.length))) {
+      if (singularOnly) continue;
+      return true;
+    }
     if (sentenceEnd) {
       if (after === "" || SENTENCE_END_CHARS.includes(after)) return true;
       continue;
@@ -614,7 +608,7 @@ function hasHabitOccurrence(text, entry) {
 }
 
 /**
- * 行级“补回”线索：原文出现某个口癖、而译文里没有该角色任何版本的写法 → 疑似说话特色流失。
+ * 行级“补回”线索：原文出现可比对口癖、而译文没有项目写法 → 疑似说话特色流失。
  * 只在“本章/本卷已按人名命中该角色”的前提下检查，避免全表乱报。
  */
 function findHabitMisses({ source, target, characters = [] } = {}) {
@@ -625,7 +619,7 @@ function findHabitMisses({ source, target, characters = [] } = {}) {
     if (item.activated === false) continue;
     const entry = item.entry;
     if (!isHabitDetectable(entry)) continue;
-    if (!hasHabitOccurrence(jp, entry)) continue;
+    if (!hasHabitOccurrence(jp, entry, { singularOnly: true })) continue;
     if (entry.expectedWritings.some((writing) => cn.includes(writing))) continue;
     misses.push({
       character: entry.character,
