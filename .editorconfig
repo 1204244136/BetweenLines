@@ -1,0 +1,8 @@
+root = true
+
+[*]
+end_of_line = lf
+
+# Match the Windows script exceptions in .gitattributes.
+[*.{bat,cmd,ps1}]
+end_of_line = crlf

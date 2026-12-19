@@ -51,6 +51,16 @@
 - 如果工作树已有用户或其他 agent 的改动，必须保留并与之协作。
 - 修改后不要进行浏览器截图验证，因为本地 Playwright 运行时缺少 `playwright-core`。
 
+### 仓库行尾与 Git 空改动
+
+[`.gitattributes`](../../.gitattributes) 和 [`.editorconfig`](../../.editorconfig) 约定文本默认按 LF 检出和保存，`.bat`、`.cmd`、`.ps1` 用 CRLF。脚本修改仓库文件时遵循同一规则，内容未变就跳过写入。此约定不用于转换用户原文或二进制文件。
+
+若 `git status` 显示未暂存修改但 `git diff -- <路径>` 为空，可能是行尾转换后索引仍缓存旧文件大小。不要为此覆盖工作文件或重新暂存整个仓库。
+
+1. 用 `git ls-files --eol -- <路径>` 核对行尾，将 `git ls-files --debug -- <路径>` 中的大小与磁盘文件比较。
+2. 确认该路径无暂存改动、冲突、模式变化或并发写入，且 `git hash-object --path=<路径> -- <路径>` 与索引对象一致。任一条件不满足就停止刷新。
+3. 将 `git --literal-pathspecs ls-files --stage -z -- <路径>` 的原始字节传给 `git update-index -z --index-info`，再用 `git status` 和 `git diff --cached` 核实空改动已消失、原暂存内容未变。
+
 ## 生成文件与重型文件
 
 除非用户明确要求，不要提交或复制：
