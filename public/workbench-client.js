@@ -456,6 +456,11 @@
         const current = notes[String(pair.to)];
         const source = space.data[String(pair.from)];
         if (!current || !current.recoveredUnverified || !source?.manualDone) continue;
+        const row = rowsById.get(String(pair.to));
+        const target = revisionTargetFor(current);
+        const approved = revisionTextFor(normalizeStoredNote(source), row);
+        if (!target || revisionTargetFor(source) !== target || !approved
+          || row?.[target] !== approved || revisionTextFor(current, row) !== approved) continue;
         delete current.recoveredUnverified;
         current.manualDone = true;
         current.done = true;
@@ -481,7 +486,7 @@
           const sourceSignature = String(raw?.rowSig || "");
           if (!targetSignature || !sourceSignature || sourceSignature !== targetSignature) continue;
           const existing = notes[String(id)];
-          if (!existing) continue;
+          if (!existing || existing.recoveredUnverified || raw.recoveredUnverified) continue;
           if (String(existing.rowSig || "") && String(existing.rowSig) !== targetSignature) continue;
           const keptManual = Boolean(existing.manualDone) || Boolean(raw.manualDone);
           existing.manualDone = keptManual;
@@ -526,33 +531,30 @@
     function mergeNotes(canonical, other) {
       const note = String(other.note || "");
       const current = String(canonical.note || "");
-      // 两份记录直接拼接会让解析层把后一份的字段覆盖前一份（备注是按行取值的）。
-      // 所以只搬「另一份记录独有」的分析内容：结论字段取基准记录，「分析：」各自只有一行时合并成一行
-      // （解析层遇到第二个「分析：」会覆盖前一个，那会丢掉基准记录的结论依据），
-      // 段首标记与结论字段行留在各自记录里，既不丢证据，也不会拼出一份自相矛盾的备注。
-      const analysis = [];
-      const others = [];
-      for (const line of note.split(/\n+/).map((item) => item.trim())) {
-        if (!line || automatedNoteMarker(line)) continue;
-        if (/^分析：/.test(line)) { analysis.push(line.slice("分析：".length).trim()); continue; }
-        if (/^(语义是否相同|是否需要修改|质量评分|评分|翻译得分|质量分级|质量等级|分级|严重程度|问题严重程度|修改结果|修改后|修改后文本)：/.test(line)) continue;
-        others.push(line);
-      }
-      const additions = [...others, analysis.length ? "分析：" + analysis.join("；") : ""].filter(Boolean)
-        .filter((line) => !current.includes(line));
+      // 只补分析，不拼接另一轮的阶段字段或改案续段。自由文本也必须与可写回的多行字段分开。
+      const parsed = parseAutomatedNote(note);
+      const details = parsed ? [parsed.analysis, parsed.stage1, parsed.stage2?.text, parsed.stage3?.text] : [note];
+      const additions = [...new Set(details.filter(Boolean).map(text => text.trim().replace(/\r?\n+/g, "；")))]
+        .filter(text => text && !current.includes(text));
       if (additions.length) {
-        // 补充行必须落在「修改结果：」之前——那是分析栏的边界，跟在它后面会被解析层并进
-        // 可供写回的成品文本（备注是按行取值的，这一段就是人工点「写回」会送出的内容）。
         const lines = current.split("\n");
-        const revisionAt = lines.findIndex((line) => /^(修改结果|修改后|修改后文本)：/.test(line.trim()));
-        const insertAt = revisionAt < 0 ? lines.length : revisionAt;
-        lines.splice(insertAt, 0, ...additions);
+        const marker = lines.findLastIndex(line => automatedNoteMarker(line.trim()));
+        const analysis = lines.findIndex((line, index) => index > marker && /^(分析|原因|问题|分析过程)：/.test(line.trim()));
+        const supplement = additions.join("；");
+        if (analysis >= 0) lines[analysis] += "；" + supplement;
+        else if (marker >= 0) lines.splice(marker + 1, 0, "分析：" + supplement);
+        else lines.push("分析：" + supplement);
         canonical.note = lines.join("\n");
       }
+      const target = revisionTargetFor(canonical);
+      if (hasExplicitRevision(canonical) || !target || target !== revisionTargetFor(other)) return;
+      if (["否", "待终审"].includes(parseAutomatedNote(current)?.modify)) return;
       if (!String(canonical.revisionText || "").trim() && String(other.revisionText || "").trim()) {
         canonical.revisionText = other.revisionText;
+        canonical.revisionTarget = other.revisionTarget;
+        if (other.revisionEdited) canonical.revisionEdited = true;
+        if (other.revisionStageActive) canonical.revisionStageActive = other.revisionStageActive;
       }
-      if (!canonical.revisionTarget && other.revisionTarget) canonical.revisionTarget = other.revisionTarget;
     }
 
     function mergeRecoveredVariants(entries) {
@@ -632,7 +634,7 @@
         if (notesPersistence.snapshot().blocked) throw new Error("本页现存记录无法解析，请先导出原始数据。");
         const result = notesTools.restoreSeed(seed, storageKey, allRows, notes, {
           stateFor: stageNoteState,
-          userChanged: (item) => Boolean(item.manualDone || (item.note && !isAutomatedNoteText(item.note))
+          userChanged: (item) => Boolean(hasExplicitRevision(item) || item.manualDone || (item.note && !isAutomatedNoteText(item.note))
             || (item.revisionText && item.revisionText !== parseAutomatedNote(item.note)?.revision)),
         });
         for (const id of Object.keys(notes)) notes[id] = normalizeStoredNote(notes[id]);
@@ -1030,15 +1032,16 @@
       const latestNote = latestAiNotePart(item.note);
       const legacyNoteHead = latestNote.split(/\r?\n(?:[ \t]*\r?\n)+/, 1)[0];
       // 旧解析在首个空行截断后清空了这两个字段；手动清空编辑器会保留目标列。
-      const recoverTruncatedRevision = parsedRevision && !manualDone
+      const recoverTruncatedRevision = parsedRevision && !manualDone && !hasExplicitRevision(value)
         && value?.revisionText === "" && value?.revisionTarget === ""
         && latestNote.startsWith("[AI校对]") && legacyNoteHead !== latestNote
         && !/(?:^|\r?\n)(修改结果|修改后|修改后文本)：/.test(legacyNoteHead);
       // 修复前的备注把归因/查证说明写在了「修改结果：」后面，解析时会并进修改结果；
       // 载入时按行剥掉，避免人工点「写回」把说明写进成品。
-      item.revisionText = (Object.prototype.hasOwnProperty.call(value || {}, "revisionText") && !recoverTruncatedRevision
+      const storedRevision = Object.hasOwn(value || {}, "revisionText") && !recoverTruncatedRevision
         ? String(value.revisionText || "")
-        : parsedRevision)
+        : parsedRevision;
+      item.revisionText = value?.revisionEdited === true ? storedRevision : storedRevision
         .split("\n")
         .filter((line) => !isNoteProseLine(line))
         .join("\n")
@@ -1051,12 +1054,25 @@
       const stageProposals = [parsedNote?.stage1Revision, parsedNote?.stage2Revision, parsedNote?.stage3Revision]
         .map((text) => String(text || "").trim())
         .filter(Boolean);
-      if (!value?.revisionStageActive && item.revisionText
+      item.revisionTarget = normalizeRevisionTarget(value?.revisionTarget);
+      if (typeof value?.revisionProposalTarget === "string") {
+        item.revisionProposalTarget = normalizeRevisionTarget(value.revisionProposalTarget);
+      }
+      if (typeof value?.revisionText === "string" && /^[123]$/.test(String(value.revisionStageActive))) {
+        item.revisionStageActive = String(value.revisionStageActive);
+      }
+      // 旧版没有手改标记。明确清空会留下目标列；自动推导的阶段稿不能当成人工输入。
+      const legacyEdit = value?.revisionEdited === undefined && !item.revisionStageActive
+        && typeof value?.revisionText === "string" && !recoverTruncatedRevision
+        && item.revisionText !== parsedRevision && !stageProposals.includes(item.revisionText)
+        && (item.revisionText || (item.revisionTarget && parsedRevision));
+      if (typeof value?.revisionEdited === "boolean") item.revisionEdited = value.revisionEdited;
+      else if (legacyEdit) item.revisionEdited = true;
+      if (!hasExplicitRevision(item) && item.revisionText
         && ["否", "待终审"].includes(String(parsedNote?.modify || "").trim())
         && stageProposals.includes(item.revisionText)) {
         item.revisionText = "";
       }
-      item.revisionTarget = normalizeRevisionTarget(value?.revisionTarget);
       if (value?.recoveredUnverified) item.recoveredUnverified = true;
       else if (value?.rowSig) item.rowSig = String(value.rowSig);
       cleanAiFailureState(item);
@@ -1065,6 +1081,11 @@
 
     function normalizeRevisionTarget(value) {
       return value === "tw" || value === "cn" ? value : "";
+    }
+
+    function hasExplicitRevision(item) {
+      return Boolean((item?.revisionEdited === true || item?.revisionStageActive)
+        && typeof item.revisionText === "string");
     }
 
     function countNoterefs(text) {
@@ -1129,7 +1150,7 @@
         targetText = targetTextOrRow;
       } else if (targetTextOrRow && typeof targetTextOrRow === "object") {
         const targetKey = revisionTargetFor(item);
-        targetText = String(targetTextOrRow[targetKey] || targetTextOrRow.cn || "");
+        targetText = String(targetTextOrRow[targetKey] || "");
       }
       if (!targetText && typeof rowsById !== "undefined" && rowsById) {
         for (const [id, n] of Object.entries(typeof notes !== "undefined" ? notes : {})) {
@@ -1137,19 +1158,16 @@
             const r = rowsById.get(String(id));
             if (r) {
               const targetKey = revisionTargetFor(item);
-              targetText = String(r[targetKey] || r.cn || "");
+              targetText = String(r[targetKey] || "");
             }
             break;
           }
         }
       }
 
-      // 1. 若用户曾通过版本切换按钮手动切换了版本，尊重用户的显式选择（非局部短语时）
-      if (item.revisionStageActive && Object.prototype.hasOwnProperty.call(item, "revisionText")) {
-        const explicit = String(item.revisionText || "");
-        if (!isPartialProposal(explicit, targetText, item.note)) {
-          return explicit;
-        }
+      // 人工改稿、清空和显式选稿优先。结构不完整时停止写回，不能改用另一份稿件。
+      if (hasExplicitRevision(item)) {
+        return isPartialProposal(item.revisionText, targetText, item.note) ? "" : item.revisionText;
       }
       // 2. 对于多阶段校对行：无关当前筛选，默认显示最后的合格全量版本（仲裁 ＞ 复审 ＞ 初审）
       const noteData = parseAutomatedNote(item.note || "", targetText);
@@ -1181,7 +1199,12 @@
     }
 
     function revisionTargetFor(item) {
-      return normalizeRevisionTarget(item?.revisionTarget) || "cn";
+      return normalizeRevisionTarget(item?.revisionTarget) || (bilingualMode ? "cn" : "");
+    }
+
+    function proposalTargetFor(item) {
+      return typeof item?.revisionProposalTarget === "string"
+        ? normalizeRevisionTarget(item.revisionProposalTarget) : revisionTargetFor(item);
     }
 
     function hasStoredNote(item) {
@@ -2171,7 +2194,7 @@
       const twDiffHtml = renderRowDiffHtml(row);
       const revision = revisionTextFor(item, row);
       const targetKey = revisionTargetFor(item);
-      const targetText = targetKey === "tw" ? row.tw : row.cn;
+      const targetText = row[targetKey];
       const revisionDiffHtml = targetText && revision ? inlineDiffHtml(targetText, revision) : "";
       const revisionMatchesTw = targetKey === "cn" && Boolean(twDiffHtml && revisionDiffHtml && twDiffHtml === revisionDiffHtml);
       const comparisons = [];
@@ -2699,11 +2722,19 @@
 
     function renderRevisionStagePills(item, id, note, targetText, revisionText) {
       const choices = revisionStageChoices(item, note, targetText);
+      const missingTarget = !revisionTargetFor(item) && (revisionText || choices.some((choice) => choice.text));
+      if (missingTarget || (!proposalTargetFor(item) && choices.some((choice) => choice.text))) {
+        const prompt = missingTarget ? "请选择修改目标" : "请选择阶段稿目标";
+        return '<div class="revision-stage-pills"><span class="stage-pills-label">' + prompt + '</span>' +
+          ["cn", "tw"].map((key) => '<button type="button" class="stage-pill-btn" data-revision-target="' + key +
+            '" data-row-id="' + escapeHtml(id) + '">' + escapeHtml(pageLabels[key]) + '</button>').join("") + '</div>';
+      }
       if (!choices.length) return "";
-      const matching = choices.filter((choice) => !choice.disabled && choice.text === String(revisionText || "").trim());
+      const sameTarget = proposalTargetFor(item) === revisionTargetFor(item);
+      const matching = choices.filter((choice) => sameTarget && !choice.disabled && choice.text === String(revisionText || "").trim());
       const active = matching.find((choice) => choice.stage === String(item?.revisionStageActive)) || matching.at(-1);
       return '<div class="revision-stage-pills" data-row-id="' + escapeHtml(id || "") + '" title="在不同阶段的修改版本间快速切换">' +
-        '<span class="stage-pills-label">版本:</span>' + choices.map((choice) =>
+        '<span class="stage-pills-label">' + (sameTarget ? "版本:" : escapeHtml(pageLabels[proposalTargetFor(item)]) + "版本:") + '</span>' + choices.map((choice) =>
           '<button type="button" class="stage-pill-btn ' + choice.cls + (active === choice ? ' is-active' : '') + '" data-apply-stage="' + choice.stage + '" data-row-id="' + escapeHtml(id || "") + '" title="' + escapeHtml(choice.title) + '"' +
           (choice.disabled ? ' disabled="" aria-disabled="true"' : '') + '>' + choice.label + '</button>'
         ).join("") + '</div>';
@@ -2715,7 +2746,7 @@
       for (const [id, row] of renderedRowsById) {
         const item = notes[id];
         const sourceRow = rowsById.get(id);
-        const targetText = String(sourceRow?.[revisionTargetFor(item)] || sourceRow?.cn || "");
+        const targetText = String(sourceRow?.[proposalTargetFor(item)] || "");
         const note = parseAutomatedNote(item?.note || "", targetText);
         const slot = row.querySelector("[data-revision-stage-slot]");
         if (slot) {
@@ -2730,13 +2761,13 @@
       const noteText = item?.note || "";
       const row = typeof rowsById !== "undefined" && rowsById ? rowsById.get(String(id || "")) : null;
       const targetKey = revisionTargetFor(item);
-      const rowTargetText = row ? String(row[targetKey] || row.cn || "") : "";
+      const rowTargetText = row ? String(row[proposalTargetFor(item)] || "") : "";
       const note = parseAutomatedNote(noteText, rowTargetText);
       if (!note) return '<div class="note-summary" hidden></div>';
 
       const revisionText = revisionTextFor(item, row || rowTargetText);
       const revisionTarget = targetKey;
-      const revisionLabel = pageLabels[revisionTarget] || (revisionTarget === "tw" ? "非原文 C" : "非原文 B");
+      const revisionLabel = revisionTarget ? pageLabels[revisionTarget] : "目标列待选择";
 
       let pipelineHtml = "";
       const hasStageTraces = Boolean(note.stage1 || note.stage2 || note.stage3);
@@ -2822,7 +2853,7 @@
                 targetBadgeHtml +
               '</div>' +
               '<div class="revision-head-actions">' +
-                '<button type="button" class="writeback-revision" data-writeback-revision="' + escapeHtml(id || "") + '" title="将修改结果直接写回原文件">写回</button>' +
+                (targetKey ? '<button type="button" class="writeback-revision" data-writeback-revision="' + escapeHtml(id || "") + '" title="将修改结果直接写回原文件">写回</button>' : "") +
                 '<button type="button" class="copy-revision" data-copy-text="' + escapeHtml(revisionText) + '" title="复制修改结果">复制</button>' +
               '</div>' +
             '</div>' +
@@ -3237,15 +3268,16 @@
         current.note = current.note + "\n\n" + note;
       }
       const parsedRevision = parseAutomatedNote(current.note)?.revision || "";
-      if (parsedRevision) {
-        const sameAutomatedNote = isAutomatedNoteText(note) && note === previousNote;
-        if (!sameAutomatedNote || !Object.prototype.hasOwnProperty.call(current, "revisionText")) {
-          current.revisionText = parsedRevision;
-        }
-        current.revisionTarget = normalizeRevisionTarget(revisionTarget) || current.revisionTarget || "cn";
-      } else if (isAutomatedNoteText(note)) {
-        current.revisionText = "";
-        current.revisionTarget = "";
+      const target = normalizeRevisionTarget(revisionTarget)
+        || (note === previousNote ? proposalTargetFor(current) : "") || (bilingualMode ? "cn" : "");
+      if (hasExplicitRevision(current)) {
+        // 新回包可更新阶段稿，不能把已经编辑的成品换到其他列。
+        if (target !== revisionTargetFor(current)) current.revisionProposalTarget = target;
+        else delete current.revisionProposalTarget;
+      } else if (parsedRevision || isAutomatedNoteText(note)) {
+        if (note !== previousNote || !Object.hasOwn(current, "revisionText")) current.revisionText = parsedRevision;
+        current.revisionTarget = target;
+        current.revisionEdited = false;
       }
       cleanAiFailureState(current);
       notes[id] = current;
@@ -3431,6 +3463,8 @@
         const current = notes[id] || { note: "", done: false, manualDone: false, aiDone: false };
         current.revisionText = revisionEditor.value;
         current.revisionTarget = revisionTargetFor(current);
+        current.revisionEdited = true;
+        delete current.revisionStageActive;
         notes[id] = current;
         const copyButton = revisionEditor.closest(".note-revision")?.querySelector(".copy-revision");
         if (copyButton) copyButton.dataset.copyText = revisionEditor.value;
@@ -3501,6 +3535,20 @@
         event.preventDefault();
         event.stopPropagation();
         setTermOpen(termButton.dataset.termChip, termButton.getAttribute("aria-expanded") !== "true");
+        return;
+      }
+      const targetButton = event.target.closest("[data-revision-target]");
+      if (targetButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        const item = notes[targetButton.dataset.rowId];
+        const target = normalizeRevisionTarget(targetButton.dataset.revisionTarget);
+        if (!item || !target) return;
+        if (!revisionTargetFor(item)) item.revisionTarget = target;
+        else if (!proposalTargetFor(item)) item.revisionProposalTarget = target;
+        else return;
+        saveNotes({ immediate: true });
+        applyFilters({ reset: false });
         return;
       }
       const applyStageBtn = event.target.closest("[data-apply-stage]");
@@ -3920,8 +3968,12 @@
       if (!rowId || !notes[rowId]) return;
       const row = typeof rowsById !== "undefined" && rowsById ? rowsById.get(rowId) : null;
       const current = notes[rowId] || { note: "", done: false };
-      const targetKey = revisionTargetFor(current);
-      const rowTargetText = row ? String(row[targetKey] || row.cn || "") : "";
+      const targetKey = proposalTargetFor(current);
+      if (!targetKey) {
+        showToast("请先为第 " + rowId + " 行选择修改目标。", { tone: "watch" });
+        return;
+      }
+      const rowTargetText = row ? String(row[targetKey] || "") : "";
       const noteData = parseAutomatedNote(notes[rowId].note, rowTargetText);
       if (!noteData) return;
 
@@ -3934,12 +3986,16 @@
       const targetText = choice.text;
       const stageName = choice.name + "方案";
 
+      const targetChanged = targetKey !== revisionTargetFor(current);
       current.revisionText = targetText;
       current.revisionStageActive = String(stage);
-      current.revisionTarget = revisionTargetFor(current);
+      current.revisionTarget = targetKey;
+      delete current.revisionProposalTarget;
+      delete current.revisionEdited;
       notes[rowId] = current;
       saveNotes();
 
+      if (targetChanged) applyFilters({ reset: false });
       const rowElem = renderedRow(rowId);
       if (rowElem) {
         let editor = rowElem.querySelector('.revision-editor[data-revision="' + CSS.escape(rowId) + '"]');

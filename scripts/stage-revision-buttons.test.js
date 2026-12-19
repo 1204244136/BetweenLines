@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { createWorkbench, storageFixture, addPoolPreset } = require("./workbench-fixture");
+const { createWorkbench, createClientFixture, currentKey, storageFixture, addPoolPreset } = require("./workbench-fixture");
+const { makeHtml } = require("./build-compare");
 const { createPresetTools } = require("../src/workbenches/translation-compare/ai-presets");
 
 const original = "他站在房间门口，认真地看了看走廊尽头的窗户，随后转身走进了安静的房间。";
@@ -39,6 +40,24 @@ function workbench(note = initialNote(), targetText = original) {
   ] });
   ui.run(`notes["1"] = ${JSON.stringify({ note, manualDone: false, aiDone: true })}; applyFilters()`);
   return ui;
+}
+
+function trilingualWorkbench(storage) {
+  const html = makeHtml([{ index: 1, jp: "原文", cn: "另一列译文", tw: original, score: 0.9, signature: "sig-1" }], {
+    comparisonMode: "trilingual", files: { jp: "A.txt", cn: "B.txt", tw: "C.txt" },
+    labels: { jp: "原文", cn: "译文 B", tw: "译文 C" },
+  }, { projectKey: "project", rowsSignature: "rows", notesStorage: { key: currentKey } });
+  return createClientFixture(html, storage);
+}
+
+async function editRevision(ui, text) {
+  const editor = ui.element("testRevisionEditor");
+  editor.dataset.revision = "1";
+  editor.value = text;
+  editor.scrollHeight = 30;
+  editor.closest = (selector) => selector === "[data-revision]" ? editor : null;
+  await ui.element("tbody").dispatch("input", { target: editor });
+  ui.run("flushNotes()");
 }
 
 function render(ui) {
@@ -155,6 +174,110 @@ test("版本按钮：真实阶段改案在预设移除后仍可选择，且选�
     assert.equal(ui.run('notes["1"].revisionText'), expected);
     assert.equal(ui.run('notes["1"].revisionStageActive'), String(stage));
   }
+});
+
+test("多阶段手改和清空在重开、重新收到结果后仍决定展示、复制和写回内容", async () => {
+  for (const typed of [original.replace("认真", "专注"), ""]) {
+    const ui = workbench(completedNote());
+    await editRevision(ui, typed);
+    const reopened = createWorkbench(ui.storage);
+    for (const page of [ui, reopened]) {
+      page.run(`writeNote("1", ${JSON.stringify(completedNote().replace("综合两个版本", "重新综合两个版本"))}, true, {}, "cn")`);
+      const html = render(page);
+      assert.equal(page.run("revisionTextFor(notes[1])"), typed);
+      assert.equal(page.run("currentRevisionEntries()[0]?.replaceText || ''"), typed);
+      if (typed) {
+        assert.ok(html.includes(`data-copy-text="${typed}"`));
+        assert.ok(html.includes(`>${typed}</textarea>`));
+      }
+      await page.run('writebackSingleRevision("1", { disabled: false })');
+      const posted = page.posts.find((item) => item.url === "/api/translation-export");
+      assert.equal(posted?.body.entries[0]?.replaceText, typed || undefined);
+    }
+  }
+});
+
+test("明确选稿重开后保留，后续编辑和重新选稿依次接管修改结果", async () => {
+  const ui = workbench(completedNote());
+  ui.run('applyStageRevision("1", "1"); flushNotes()');
+  const reopened = createWorkbench(ui.storage);
+  assert.equal(reopened.run("notes[1].revisionStageActive"), "1");
+  assert.equal(reopened.run("currentRevisionEntries()[0].replaceText"), initial);
+  await editRevision(reopened, "");
+  assert.equal(reopened.run("currentRevisionEntries().length"), 0);
+  reopened.run('applyStageRevision("1", "2"); flushNotes()');
+  assert.equal(createWorkbench(ui.storage).run("currentRevisionEntries()[0].replaceText"), reviewed);
+});
+
+test("三语待终审和维持原译时保留校对目标，重开选取改案仍写回 C 列", async () => {
+  for (const note of [pendingArbitrationNote(), pendingArbitrationNote().replace("待终审", "否") + "\nArbiter仲裁[维持原译]：不改。"]) {
+    const ui = trilingualWorkbench(storageFixture());
+    ui.run(`writeNote("1", ${JSON.stringify(note)}, true, {}, "tw"); flushNotes()`);
+    assert.equal(ui.run("currentRevisionEntries().length"), 0);
+    const reopened = trilingualWorkbench(ui.storage);
+    reopened.run('applyStageRevision("1", "2"); flushNotes()');
+    const selected = trilingualWorkbench(ui.storage);
+    const entry = selected.run("currentRevisionEntries()[0]");
+    assert.equal(entry?.targetKey, "tw");
+    assert.equal(entry.searchText, original);
+    assert.equal(entry.replaceText, reviewed);
+    await selected.run('writebackSingleRevision("1", { disabled: false })');
+    const post = selected.posts.find((item) => item.url === "/api/translation-export");
+    assert.equal(post.body.entries[0].targetKey, "tw");
+  }
+});
+
+test("三语旧记录缺目标列时先选列再选稿，不使用当前全局设置推断", async () => {
+  const ui = trilingualWorkbench(storageFixture({ [currentKey]: JSON.stringify({
+    1: { note: pendingArbitrationNote(), revisionText: "", revisionTarget: "" },
+  }) }));
+  ui.run('aiIds.target.value = "cn"; applyStageRevision("1", "2")');
+  assert.equal(ui.run("currentRevisionEntries().length"), 0);
+  assert.match(render(ui), /data-revision-target="tw"/);
+  const button = { dataset: { revisionTarget: "tw", rowId: "1" } };
+  await ui.element("tbody").dispatch("click", {
+    target: { closest: (selector) => selector === "[data-revision-target]" ? button : null },
+    preventDefault() {}, stopPropagation() {},
+  });
+  ui.run('applyStageRevision("1", "2"); flushNotes()');
+  assert.equal(ui.run("currentRevisionEntries()[0].targetKey"), "tw");
+});
+
+test("另一列的回包保留人工稿及其目标，显式选取新稿后才切换列", async () => {
+  const ui = trilingualWorkbench(storageFixture());
+  ui.run(`writeNote("1", ${JSON.stringify(completedNote())}, true, {}, "tw")`);
+  const typed = original.replace("认真", "专注");
+  await editRevision(ui, typed);
+  ui.run(`writeNote("1", ${JSON.stringify(pendingArbitrationNote())}, false, {}, "cn"); flushNotes()`);
+  const reopened = trilingualWorkbench(ui.storage);
+  const before = reopened.run("currentRevisionEntries()[0]");
+  assert.equal(before.targetKey, "tw");
+  assert.equal(before.replaceText, typed);
+  reopened.run('applyStageRevision("1", "2")');
+  const after = reopened.run("currentRevisionEntries()[0]");
+  assert.equal(after.targetKey, "cn");
+  assert.equal(after.replaceText, reviewed);
+});
+
+test("三语已有人工稿时，无目标的新版阶段结果也须先选列", async () => {
+  const ui = trilingualWorkbench(storageFixture());
+  ui.run(`writeNote("1", ${JSON.stringify(completedNote())}, true, {}, "tw")`);
+  await editRevision(ui, original.replace("认真", "专注"));
+  ui.run(`writeNote("1", ${JSON.stringify(pendingArbitrationNote())}, false); flushNotes()`);
+  const reopened = trilingualWorkbench(ui.storage);
+  assert.match(render(reopened), /data-revision-target="cn"/);
+  assertCannotApply(reopened, 2);
+  assert.equal(reopened.run("currentRevisionEntries()[0].targetKey"), "tw");
+});
+
+test("新版自动稿重载后仍保留自动标志，人工输入的说明样式正文保持原样", async () => {
+  const ui = workbench();
+  ui.run(`writeNote("1", ${JSON.stringify(completedNote())}, true, {}, "cn"); flushNotes()`);
+  const reopened = createWorkbench(ui.storage);
+  assert.equal(reopened.run("notes[1].revisionEdited"), false);
+  const typed = "初审建议：这一行本身就是实际需要保留的正文。";
+  await editRevision(reopened, typed);
+  assert.equal(createWorkbench(ui.storage).run("revisionTextFor(notes[1])"), typed);
 });
 
 test("版本按钮：真实复审记录缺改案时显示禁用按钮，不能用初审替代复审文本", () => {

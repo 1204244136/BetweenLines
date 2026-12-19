@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { currentKey, siblingKey, storageFixture, createWorkbench, toastMessages } = require("./workbench-fixture");
+const { currentKey, siblingKey, storageFixture, createWorkbench, createClientFixture, toastMessages } = require("./workbench-fixture");
+const { makeHtml } = require("./build-compare");
 
 const prefilterNote = "[规则预筛]\n语义是否相同：相同\n是否需要修改：否\n分析：规则预筛判定通过。";
 const aiNote = "[AI校对]\n语义是否相同：不同\n是否需要修改：是\n分析：漏译。\n修改结果：改写后的译文内容。";
@@ -141,7 +142,7 @@ function damagedCurrentSpace() {
   for (let index = 1; index <= 12; index += 1) {
     const rewritten = index === 3 || index === 5 || index === 7;
     space[index] = rewritten
-      ? { note: aiNote, recoveredUnverified: true }
+      ? { note: aiNote, revisionText: `第${index}段写回后的正文内容占位文本`, recoveredUnverified: true }
       : { note: prefilterNote, done: true, manualDone: true, aiDone: true, rowSig: `sig-${index}` };
   }
   return space;
@@ -178,6 +179,90 @@ test("载入已有未核验记录时保留原空间，手工找回才能补充�
   assert.equal(saved[3].manualDone, true);
   assert.equal(saved[13].manualDone, true, "显式找回结果要保存");
   assert.equal(storage.getItem(siblingKey), historyRaw, "手工找回始终保留来源空间");
+});
+
+test("预览再取消不会用另一版本或另一列的历史确认放行未核验修订", async () => {
+  const current = damagedCurrentSpace();
+  current[3].revisionText = "这是另一份按行号搬来的改稿。";
+  current[5].revisionTarget = "tw";
+  const history = healedHistorySpace();
+  history[7].revisionTarget = "tw";
+  current[7].revisionTarget = "tw";
+  const rows = healedRowSet().map((row) => ({ ...row, tw: "第三列的其他内容" }));
+  const ui = createWorkbench(storageFixture({
+    [currentKey]: JSON.stringify(current), [siblingKey]: JSON.stringify(history),
+  }), { rows });
+  ui.run(`previewNotesRecovery(freshNotesSpace(${JSON.stringify(siblingKey)})); notesPanelIds.dialog.close(); flushNotes()`);
+  const saved = JSON.parse(ui.run("notesStorage.getItem(storageKey)"));
+  for (const id of [3, 5, 7]) {
+    assert.equal(saved[id].recoveredUnverified, true);
+    assert.equal(saved[id].manualDone, false);
+    assert.equal(saved[id].rowSig, undefined);
+    await ui.run(`writebackSingleRevision("${id}", { disabled: false })`);
+  }
+  assert.equal(ui.run("currentRevisionEntries().length"), 0);
+  assert.equal(ui.posts.some((item) => item.url === "/api/translation-export"), false);
+});
+
+test("预览同签名历史时不向未核验条目合并改稿或确认", () => {
+  const ui = createWorkbench(storageFixture({
+    [currentKey]: JSON.stringify({ 1: { note: "未知来源", recoveredUnverified: true } }),
+    [siblingKey]: JSON.stringify({ 1: { note: aiNote, revisionText: "其他改稿", manualDone: true, rowSig: "sig-1" } }),
+  }));
+  ui.run(`previewNotesRecovery(freshNotesSpace(${JSON.stringify(siblingKey)}))`);
+  assert.equal(ui.run("notes[1].revisionText"), "");
+  assert.equal(ui.run("notes[1].manualDone"), false);
+  assert.equal(ui.run("notes[1].recoveredUnverified"), true);
+});
+
+test("三语历史预览只补充分析，异列人工稿和阶段稿不能改变本页选稿及其写回列", () => {
+  const html = makeHtml([{ index: 1, jp: "原文", cn: "第二列正文。", tw: "第三列正文。", score: 0.9, signature: "sig-1" }], {
+    comparisonMode: "trilingual", files: { jp: "A.txt", cn: "B.txt", tw: "C.txt" },
+    labels: { jp: "原文", cn: "第二列", tw: "第三列" },
+  }, { projectKey: "project", rowsSignature: "rows", notesStorage: { key: currentKey } });
+  const pending = ["[AI校对]", "语义是否相同：不同", "是否需要修改：待终审",
+    "Gatekeeper初审：需要调整。", "初审改案：第三列初审稿。",
+    "Stylist复审[调整]：提交仲裁。", "复审改案：第三列复审稿。"].join("\n");
+  const current = { note: pending, revisionTarget: "tw", revisionText: "", revisionEdited: false, rowSig: "sig-1" };
+  for (const record of [
+    { note: "历史人工备注", revisionText: "第二列人工稿。", revisionTarget: "cn", revisionEdited: true },
+    { note: pending.replaceAll("第三列", "第二列").replace("需要调整。", "历史初审分析。"), revisionText: "", revisionTarget: "cn" },
+    { note: "同列补充备注", revisionText: "", revisionTarget: "tw" },
+  ]) {
+    const history = JSON.stringify({ 1: { ...record, rowSig: "sig-1", manualDone: true } });
+    const storage = storageFixture({ [currentKey]: JSON.stringify({ 1: current }), [siblingKey]: history });
+    const ui = createClientFixture(html, storage);
+    ui.run(`previewNotesRecovery(freshNotesSpace(${JSON.stringify(siblingKey)})); notesPanelIds.dialog.close(); flushNotes()`);
+    const reopened = createClientFixture(html, storage);
+    assert.equal(reopened.run("notes[1].manualDone"), true);
+    assert.match(reopened.run("notes[1].note"), /历史人工备注|历史初审分析|同列补充备注/);
+    assert.equal(reopened.run("currentRevisionEntries().length"), 0);
+    reopened.run('applyStageRevision("1", "2")');
+    const entry = reopened.run("currentRevisionEntries()[0]");
+    assert.equal(entry.targetKey, "tw");
+    assert.equal(entry.searchText, "第三列正文。");
+    assert.equal(entry.replaceText, "第三列复审稿。");
+    assert.equal(storage.getItem(siblingKey), history);
+  }
+});
+
+test("同列历史预览不能把旧自动稿恢复成待终审或维持原译行的默认成品", () => {
+  for (const conclusion of ["待终审", "否"]) {
+    const note = ["[AI校对]", "语义是否相同：不同", "是否需要修改：" + conclusion,
+      "Gatekeeper初审：检查措辞。", "初审改案：过程稿。", "Stylist复审[调整]：提交仲裁。", "复审改案：复审稿。"].join("\n");
+    const storage = storageFixture({
+      [currentKey]: JSON.stringify({ 1: { note, revisionTarget: "cn", revisionText: "", rowSig: "sig-1" } }),
+      [siblingKey]: JSON.stringify({ 1: { note: aiNote, revisionTarget: "cn", revisionText: "改写后的译文内容。",
+        revisionEdited: false, rowSig: "sig-1" } }),
+    });
+    const ui = createWorkbench(storage);
+    ui.run(`previewNotesRecovery(freshNotesSpace(${JSON.stringify(siblingKey)})); notesPanelIds.dialog.close(); flushNotes()`);
+    for (const page of [ui, createWorkbench(storage)]) {
+      assert.equal(page.run("currentRevisionEntries().length"), 0);
+      assert.equal(page.run("notes[1].revisionText"), "");
+      assert.match(page.run("notes[1].note"), /漏译/);
+    }
+  }
 });
 
 test("载入已保存空间不自动追加历史记录或人工确认", () => {

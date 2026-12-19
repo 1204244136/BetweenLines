@@ -215,6 +215,39 @@ test("生成页面以磁盘回读为保存成功，迁移失败可重试且浏�
   assert.equal(JSON.parse(f.store.read(currentKey).raw)["1"].note, "更新后的人工备注");
 });
 
+test("首次手工导入当前空间按历史副本登记，立即编辑并重开仍保留两份内容", async (t) => {
+  const f = fixture(t);
+  const open = () => createWorkbench(storageFixture(), { diskBootstrap: f.store.list(),
+    windowData: { location: { protocol: "http:" } },
+    apiResponses: Object.fromEntries(["write", "import"].map((action) => ["/api/notes/spaces/" + action,
+      async (request) => (await f.request("/api/notes/spaces/" + action, request)).json()])) });
+  const ui = open();
+  const backup = { key: currentKey, raw: raw("备份中的备注") };
+  const file = ui.element("importNotesFile");
+  file.files = [{ text: async () => JSON.stringify({ format: "betweenlines-notes", version: 1, spaces: [backup] }) }];
+  await file.dispatch("change");
+  const archive = ui.run("collectNotesSpaces().find((space) => !space.current)");
+  assert.equal(archive?.raw, backup.raw);
+  assert.equal(archive.sameSnapshot, true);
+  assert.equal(f.store.read(currentKey).version, null);
+  await ui.run('notes["2"] = { note: "刚刚编辑" }; saveNotes({ immediate: true }); notesStorage.flush()');
+  const reloaded = open();
+  assert.equal(reloaded.run('notes["2"].note'), "刚刚编辑");
+  assert.equal(reloaded.run("collectNotesSpaces().find((space) => !space.current).raw"), backup.raw);
+  const repeated = await reloaded.run(`notesStorage.importSpaces([${JSON.stringify(backup)}])`);
+  assert.equal(repeated.skipped, 1);
+  assert.equal(f.store.list().spaces.length, 2);
+});
+
+test("手工导入命中另一页面刚创建的同内容空间也不能认领其版本", async (t) => {
+  const f = fixture(t);
+  const disk = f.create();
+  const source = { key: currentKey, raw: raw("另页新建") };
+  f.store.write({ ...source, expectedVersion: null });
+  await assert.rejects(disk.importSpaces([source]), /其他页面/);
+  assert.equal(disk.snapshot().blocked, true);
+});
+
 test("迁移并发新建当前空间保留双方且暂停提交，导入不能绕过当前空间版本检查", async (t) => {
   const f = fixture(t);
   const browser = storageFixture({ [currentKey]: raw("本页旧记录") });

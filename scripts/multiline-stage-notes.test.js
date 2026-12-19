@@ -124,4 +124,7 @@ test("多段旧备注恢复：修复解析故障留下的空改案，保留人�
   assert.equal(ui.run('notes["2"].revisionText'), "");
   assert.equal(ui.run('notes["3"].revisionText'), records[3].revisionText);
   assert.equal(ui.run('notes["4"].revisionText'), "");
+  assert.equal(ui.run('revisionTextFor(notes["1"])'), finalRevision);
+  assert.equal(ui.run('revisionTextFor(notes["2"])'), "");
+  assert.equal(ui.run('revisionTextFor(notes["3"])'), records[3].revisionText);
 });

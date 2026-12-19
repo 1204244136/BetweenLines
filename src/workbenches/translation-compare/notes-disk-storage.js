@@ -50,7 +50,7 @@ function createDiskNotesStorage({ bootstrap, browserStorage, request, currentKey
   }
   function acceptImport(space, sourceKey) {
     const previous = confirmed.get(currentKey);
-    if ((space.key === currentKey && previous && previous.raw !== space.raw)
+    if ((space.key === currentKey && (previous ? previous.version !== space.version : sourceKey !== currentKey))
       || (sourceKey === currentKey && !previous && space.key !== sourceKey)) {
       blocked = true;
       failure = new Error("当前空间在迁移或导入期间被其他页面修改；旧记录已归档，请导出本页后刷新核对。");
@@ -186,9 +186,11 @@ function createDiskNotesStorage({ bootstrap, browserStorage, request, currentKey
       const imported = [];
       let skipped = 0;
       for (const item of spaces) {
-        const { space } = await call("import", item);
+        // 手工导入保留为历史空间，不能让尚未保存的本页认领备份的磁盘版本。
+        const key = item.key === currentKey ? currentKey + ":import-" + Date.now() : item.key;
+        const { space } = await call("import", { key, raw: item.raw });
         verify(space, item.raw);
-        if (!acceptImport(space, item.key)) { onStateChange(); throw failure; }
+        if (!acceptImport(space, key)) { onStateChange(); throw failure; }
         if (space.key !== currentKey) values.set(space.key, space.raw);
         if (!space.skipped) { imported.push(space.key); }
         else skipped += 1;
