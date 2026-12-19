@@ -63,7 +63,7 @@
 - **启停与轮询时序**：阶段启停请求前及成功回包后调用 `invalidateStatusRequests`；此前发出的状态查询不得覆盖新的控制状态，也不消费旧回包的结果或推进游标。接收模块在该查询收尾后补取状态，仍按原游标交付结果。启动应答前禁用总停止，总停止应答前禁止加入新阶段，避免交叉请求使停止后又出现新运行。
 - **两阶段交付**：`begin(ai)` 在原状态渲染位置观察换轮，返回项目身份与清除拦截的只读 receipt，不提前推进游标。`commit(receipt, applyBatch)` 按待遗忘行、恢复忽略运行、去重键及当前行签名准入；页面 adapter 先登记预筛集合，再批量写备注、安排保存并报告拒绝，全部完成后消费游标。去重仍在签名检查前登记，版本键保留 `result.runId + index + (resultRevision || status)` 的口径。
 - **异常时序**：应用或提示抛错时不推进游标，已登记的去重状态保留；存储保存失败不回滚内存成果，也不阻止游标推进。无当前行签名时不新增拒绝条件；错误签名的重复回包只提示一次。
-- **请求 adapter**：`refresh()` 自报项目与行集身份、当前档案、运行号及游标，每批 64 条，一次只允许一个状态请求；结果未收齐时按 16ms 追赶。页面继续每 1.5 秒触发刷新。状态请求沿用 `data.ok` 判据；结果清除同时检查 HTTP 与 `data.ok`，不因共用 adapter 统一成新的错误口径。
+- **请求 adapter**。每次 `refresh()` 自报项目与行集身份、当前档案、运行号及游标，每批 64 条，一次只允许一个状态请求。只有同项目、同行集的结果尚未收齐且游标实际推进时才在 16 ms 后追赶下一批。启停使在途查询失效时仍在 16 ms 后补取状态。页面继续每 1.5 秒触发刷新。状态请求沿用 `data.ok` 判据。清除 AI 运行记录时传入本页的 `projectKey` 和 `rowsSignature`，同时检查 HTTP 与 `data.ok`。
 - **清除与迟到回包**：`resetReception()` 只清运行号、游标与去重，不取消尚未完成的请求或追赶定时器，不清运行/行拦截。`discardCurrentRun()` 记当前运行并清去重，保留游标；`ignoreRun(runId)` 只记运行。已清除运行只拦静止回包，运行中的旧回包仍按原规则接收；换轮观察先于项目及清除检查，跨项目状态也沿用原来的运行号/游标观察口径。
 - **遗忘行**：`forgetRows()` 先登记行再请求服务端清除，失败保留；`snapshot()` 提供独立的待遗忘行清单供启动请求携带，成功后 `acknowledgeForgotten()` 仅确认该次携带的行，等待期间新登记的其他行继续隔离。
 - **生成与验证**：渲染器注入同一 factory，不能复制接收实现或加载常驻 AI 任务状态。`refreshAiStatus()` 保留为页面触发入口。定向验证：`node --test scripts/ai-result-reception.test.js scripts/ai-result-reception-client.test.js scripts/prefilter-restore.test.js scripts/notes-recovery-seed.test.js scripts/ai-proofread-clear-dialog.test.js`；module 测试使用可控请求/时钟，生成页面测试执行真实内联脚本，覆盖请求未完成时清除记录、迟到回包、分页与存储失败。

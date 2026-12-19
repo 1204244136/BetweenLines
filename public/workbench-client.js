@@ -5994,7 +5994,11 @@
         clearLocalAiCache();
         renderClearedAiStatus();
         try {
-          const response = await apiFetch("/api/ai-proofread/cache/clear", { method: "POST" });
+          const response = await apiFetch("/api/ai-proofread/cache/clear", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ projectKey: pageMeta.projectKey, rowsSignature: pageMeta.rowsSignature }),
+          });
           const data = await response.json();
           if (!response.ok || !data.ok) throw new Error(data.error || "清除失败。");
           aiResultReception.ignoreRun(data.ai?.runId);

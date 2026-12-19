@@ -141,6 +141,19 @@ test("清除行失败保留墓碑；指定确认只解除对应行，成功请�
   assert.equal(consume(session, status([result(1), result(2)], { resultRevision: 4 })).applied, 2);
 });
 
+test("其他项目、行集或游标未前进的回包不触发快速追赶", async () => {
+  for (const overrides of [{ projectKey: "other" }, { rowsSignature: "other" }, { resultRevision: 1 }]) {
+    const timers = fakeTimers();
+    const session = reception({ timers,
+      requestStatus: async () => ({ ok: true, ai: status([], { hasMoreResults: true, resultRevision: 2, ...overrides }) }),
+      onStatus(packet) { consume(session, packet); },
+    });
+    consume(session, status([result(1)]));
+    await session.refresh();
+    assert.equal(timers.pending.size, 0);
+  }
+});
+
 test("受控轮询：请求互斥、每批游标参数与 16ms 追赶均由接收会话持有", async () => {
   const timers = fakeTimers();
   const requests = [];

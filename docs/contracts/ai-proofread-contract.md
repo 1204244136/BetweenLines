@@ -483,10 +483,10 @@ AI 结果是可重新交付的服务端产物，按下述规则保留运行结�
 - **合并而非覆盖**：写盘时与盘上已有结果按行号 upsert 合并。新一轮可能只跑了少数行（其余被判定为「已完成」而跳过），整份覆盖会把上一轮的结论抹掉。
 - **恢复路径**：`clientStatus({ projectKey, rowsSignature })` 在「没有运行中的任务、且内存里没有任何结果」时，通过结果实例认领落盘结果，并重新编号 `resultRevision`，让页面照常按修订游标增量拉取。工作台在每次状态轮询时自报这两个身份（见 `public/workbench-client.js` 的 `refreshAiStatus`）。
 - **浏览器接收**：`ai-result-reception.js` 持有交付游标、去重与清除拦截，页面经两阶段接收把合格结果写入备注；请求追赶、异常时序及清除兼容细则归 [工作台契约](workbench-notes-spaces.md#浏览器-ai-结果接收ai-result-receptionjs)。
-- **交付兼容**：无分页且游标为 0 时按行号交付最新结果；分页或非零游标则交付修订日志，同一行的多个版本不去重。`runId` 不匹配时忽略旧游标，`resultLimit` 仍为 0–500（0 不限量），`includeResults:false` 不消费游标。缺项目身份不能触发磁盘恢复，但仍可读取已在内存的结果；身份不匹配时只隐藏结果。恢复及显式局部清除按现行规则重编号并保留 `runId`。
+- 项目或行集不匹配时不交付结果，并返回 `hasMoreResults: false`。无分页且游标为 0 时按行号交付最新结果。分页或非零游标交付修订日志，同一行的多个版本不去重。`runId` 不匹配时忽略旧游标，`resultLimit` 为 0–500（0 不限量），`includeResults:false` 不消费游标。缺项目身份不能触发磁盘恢复，但仍可读取内存结果。恢复及显式局部清除重编号并保留 `runId`。
 - **身份校验**：读盘时校验文件里的 `projectKey` / `rowsSignature` 与请求方一致，对不上就当作没有——宁可让页面显示「无结果」，也不把别的项目的结论交付出去。
 - **部分清除**：服务端 `/api/ai-proofread/results/clear` 接收显式行号，结果实例移除对应项目 + 行集的磁盘结果，并同步清除同身份的内存结果。工作台开始不主动清空备注或结果；启动请求仍携带已有的 `forgetResultIndexes`，作为显式遗忘行的重试兜底，只先删磁盘，再按既有条件取得旧内存快照并初始化本轮。
-- **清理**：`clearProofreadCache()`（页面的「清除 AI 运行记录」）连盘上那一份一起删，否则刷新页面又会把它装回来。删除项目时同路径一并清理。
+- 「清除 AI 运行记录」请求必须指定 `projectKey` 和 `rowsSignature`，缺失或无效时拒绝。只删除指定行集的磁盘结果，内存仍属于该行集时才重置任务和游标。内部切换项目、重新生成继续只重置内存。删除项目时清理该项目的全部结果。
 - 回归：`node --test scripts/proofread-results.test.js scripts/ai-results-persist.test.js scripts/ai-proofread-status.test.js scripts/ai-stage-metrics-regression.test.js`。结果实例测试使用真实临时目录与可控定时器；任务入口回归同时验证重复行更新的指标撤销与分页交付。
 
 ---

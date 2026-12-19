@@ -83,15 +83,19 @@ function createProofreadResults({ dataDir, timers = { setTimeout, clearTimeout }
     if (typeof timer?.unref === "function") timer.unref();
   }
 
-  function reset({ clearPersisted = false } = {}) {
-    cancelPersist();
-    if (clearPersisted && metadata.projectKey && metadata.rowsSignature) {
-      removeResults(metadata.projectKey, metadata.rowsSignature, storageOptions);
+  function reset({ clearPersisted = false, scope = metadata } = {}) {
+    if (clearPersisted && scope.projectKey && scope.rowsSignature) {
+      if (!removeResults(scope.projectKey, scope.rowsSignature, storageOptions)) {
+        throw new Error("无法清除指定项目的 AI 运行记录，请检查文件后重试。");
+      }
     }
+    if (!sameScope(scope)) return false;
+    cancelPersist();
     metadata = emptyMetadata();
     results = new Map();
     changes = [];
     revision = 0;
+    return true;
   }
 
   return {
@@ -149,17 +153,16 @@ function createProofreadResults({ dataDir, timers = { setTimeout, clearTimeout }
       const scopeMatches = (!requestedProjectKey && !requestedRowsSignature)
         || (requestedProjectKey === String(metadata.projectKey || "")
           && requestedRowsSignature === String(metadata.rowsSignature || ""));
-      const selected = options.includeResults === false ? []
+      const visible = !scopeMatches || options.includeResults === false ? []
         : (limit || afterRevision ? changes.slice(afterRevision, limit ? afterRevision + limit : undefined)
           : [...results.values()].sort((a, b) => a.index - b.index));
-      const visible = scopeMatches ? selected : [];
       const delivered = options.includeResults === false ? afterRevision
         : (limit || afterRevision ? (visible.length ? visible.at(-1).resultRevision : afterRevision) : revision);
       return {
         results: visible,
         resultRevision: delivered,
         latestResultRevision: revision,
-        hasMoreResults: delivered < revision,
+        hasMoreResults: scopeMatches && delivered < revision,
       };
     },
     forget(scope, indexes, { memory = true } = {}) {

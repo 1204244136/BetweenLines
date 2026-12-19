@@ -95,8 +95,10 @@ function createAiResultReception({
       }
       // status 原本只检查 data.ok；HTTP 状态由各请求 adapter 按原口径处理。
       if (data.ok) {
+        const previousRevision = runId && runId === data.ai?.runId ? revision : 0;
         onStatus(data.ai);
-        hasMoreResults = Boolean(data.ai?.hasMoreResults);
+        hasMoreResults = Boolean(data.ai?.hasMoreResults && data.ai.projectKey === projectKey
+          && data.ai.rowsSignature === rowsSignature && revision > previousRevision);
       }
     } catch {
       if (requestedGeneration === statusGeneration) onUnavailable();

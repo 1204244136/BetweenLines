@@ -74,7 +74,8 @@ async function handleAiRoutes(req, res, pathname, searchParams) {
 
   if (req.method === "POST" && pathname === "/api/ai-proofread/cache/clear") {
     try {
-      sendJson(res, 200, { ok: true, ai: clearProofreadCache() });
+      const scope = await readJson(req);
+      sendJson(res, 200, { ok: true, ai: clearProofreadCache({ scope }) });
     } catch (error) {
       sendJson(res, error.code === "RUNNING" ? 409 : 400, { ok: false, error: error.message, ai: aiProofreadStatus() });
     }

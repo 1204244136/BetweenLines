@@ -84,6 +84,8 @@ for (const running of [false, true]) {
     await client.reply(0, status([result(1)]));
     await ui.refresh();
     await ui.element("clearAiLog").dispatch("click");
+    assert.deepEqual(ui.posts.find(({ url }) => url === "/api/ai-proofread/cache/clear")?.body,
+      { projectKey: "project", rowsSignature: "rows" });
     assert.equal(ui.run('notes["1"].note'), passed, "清运行保留已有备注");
     await client.reply(1, status([result(2, 2)], { running, resultRevision: 2 }));
     assert.equal(ui.run('notes["2"]?.note || ""'), running ? passed : "");

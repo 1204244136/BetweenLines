@@ -71,7 +71,7 @@ test("结果交付保持旧 runId、缺身份、异项目和不消费游标的�
   assert.deepEqual(foreign.results, []);
   assert.equal(foreign.resultRevision, 1);
   assert.equal(foreign.latestResultRevision, 3);
-  assert.equal(foreign.hasMoreResults, true);
+  assert.equal(foreign.hasMoreResults, false, "其他项目没有可追赶的结果");
   const statusOnly = results.read({ runId: metadata.runId, afterRevision: 2, includeResults: false });
   assert.deepEqual(statusOnly.results, []);
   assert.equal(statusOnly.resultRevision, 2);

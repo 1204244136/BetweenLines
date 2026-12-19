@@ -122,6 +122,38 @@ test("同一服务先认领一个项目后，另一个项目仍能按自己的�
   assert.equal(pageB.results[0].note, "B");
 });
 
+test("跨页轮询后清除只作用于发起页指定的项目和行集", async () => {
+  const { Readable } = require("node:stream");
+  const { handleAiRoutes } = require("../src/runtime/routes/ai");
+  async function clear(payload) {
+    const req = Readable.from([Buffer.from(JSON.stringify(payload))]);
+    req.method = "POST";
+    req.headers = { "content-type": "application/json" };
+    const res = { writeHead(code) { this.code = code; }, end(value) { this.data = JSON.parse(value); } };
+    await handleAiRoutes(req, res, "/api/ai-proofread/cache/clear");
+    return res;
+  }
+  const a = { projectKey: "clear-a", rowsSignature: "rows-a" };
+  const b = { projectKey: "clear-b", rowsSignature: "rows-b" };
+  for (const item of [a, b, { ...a, rowsSignature: "old" }]) {
+    writeResults(item.projectKey, item.rowsSignature, { runId: item.projectKey, results: [{ index: 1 }] });
+    clientStatus(item);
+  }
+  clientStatus(b);
+  for (const invalid of [{}, { projectKey: a.projectKey }, { ...a, rowsSignature: " " }]) {
+    assert.equal((await clear(invalid)).code, 400);
+    assert.ok(readResults(b.projectKey, b.rowsSignature));
+  }
+  assert.equal((await clear(a)).code, 200);
+  assert.equal(readResults(a.projectKey, a.rowsSignature), null);
+  assert.ok(readResults(a.projectKey, "old"));
+  assert.ok(readResults(b.projectKey, b.rowsSignature));
+  assert.equal(clientStatus().runId, b.projectKey);
+  assert.equal((await clear(b)).code, 200);
+  assert.equal(clientStatus().runId, "");
+  assert.equal(readResults(b.projectKey, b.rowsSignature), null);
+});
+
 test("清除未确认行时只移除指定行，旧落盘结果不会被重新交付", () => {
   clearProofreadCache();
   const rows = Array.from({ length: 2 }, (_, offset) => ({

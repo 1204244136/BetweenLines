@@ -895,11 +895,6 @@ function makePrefilterResult(row, labels, classification, comparisonMode = "tril
   };
 }
 
-function resetIdleStatus({ clearPersisted = false } = {}) {
-  proofreadResults.reset({ clearPersisted });
-  resetIdleTaskStatus();
-}
-
 function resetIdleTaskStatus() {
   status.poolEnabled = false;
   status.poolRuntime = null;
@@ -1429,13 +1424,18 @@ function updateStagePresets(payload = {}) {
 // clearPersisted 默认 true：「清除 AI 运行记录」必须连落盘的一份一起清，否则刷新页面时它又会被装回来。
 // 切换项目、开始生成只需重置内存状态，必须传 false：落盘结果按「项目 + 行集」隔离，
 // 删掉它们会让切回项目或行集未变的重新生成之后再也找不回仍然有效的 AI 结论。
-function clearProofreadCache({ clearPersisted = true } = {}) {
+function clearProofreadCache({ clearPersisted = true, scope } = {}) {
   if (status.running) {
     const error = new Error(status.kind === "prefilter" ? "预筛选正在运行，请先停止任务再清除缓存。" : "AI 校对正在运行，请先停止任务再清除缓存。");
     error.code = "RUNNING";
     throw error;
   }
-  resetIdleStatus({ clearPersisted });
+  if (scope !== undefined && ![scope?.projectKey, scope?.rowsSignature].every(
+    (key) => typeof key === "string" && /^[a-zA-Z0-9_.-]{1,80}$/.test(key),
+  )) throw new Error("清除 AI 运行记录需要有效的项目和行集标识，请应用新布局后重新打开工作台。");
+  // 别页轮询可能已让内存切换到另一份结果，只重置与发起页一致的任务。
+  if (proofreadResults.reset({ clearPersisted, scope })) resetIdleTaskStatus();
+  else return { projectKey: scope.projectKey, rowsSignature: scope.rowsSignature, runId: "", running: false, results: [] };
   return clientStatus();
 }
 
