@@ -291,23 +291,34 @@ function resolveProjectArtifact(projectKey, artifactName, options = {}) {
   return file;
 }
 
-function readProjectSelection(projectKey, options = {}) {
-  return readJson(resolveProjectArtifact(projectKey, "input-selection.json", options));
+function readProjectBackupSetting(projectKey, options = {}) {
+  const file = path.join(projectDirectory(storageLayout(options.dataDir), projectKey), "settings.json");
+  if (!fs.existsSync(file)) return undefined;
+  const settings = readJson(file);
+  if (typeof settings.writebackBackup !== "boolean") throw new Error("项目写回备份设置损坏。");
+  return settings.writebackBackup;
 }
 
-function updateProjectSelection(projectKey, mutator, options = {}) {
-  const file = resolveProjectArtifact(projectKey, "input-selection.json", options);
-  const current = readJson(file);
-  const updated = typeof mutator === "function" ? mutator(current) : { ...current, ...mutator };
-  writeJsonAtomic(file, updated);
+function readProjectSelection(projectKey, options = {}) {
+  const selection = readJson(resolveProjectArtifact(projectKey, "input-selection.json", options));
+  const backup = readProjectBackupSetting(projectKey, options);
+  if (backup !== undefined) selection.writebackBackup = backup;
+  return selection;
+}
+
+function updateProjectSelection(projectKey, { writebackBackup }, options = {}) {
+  const current = readProjectSelection(projectKey, options);
+  if (typeof writebackBackup !== "boolean") throw new Error("请提供有效的写回备份设置。");
   const layout = storageLayout(options.dataDir);
-  const activePointer = readActivePointer(layout);
-  if (activePointer?.projectKey === safeProjectKey(projectKey) && fs.existsSync(layout.runtimeSelectionFile)) {
-    try {
-      writeJsonAtomic(layout.runtimeSelectionFile, updated);
-    } catch {}
+  writeJsonAtomic(path.join(projectDirectory(layout, projectKey), "settings.json"), { writebackBackup });
+  // 控制台可能已经登记了下一次构建的文件或辅助表，不能用旧快照整份覆盖。
+  if (fs.existsSync(layout.runtimeSelectionFile)) {
+    const pending = readJson(layout.runtimeSelectionFile);
+    if (projectSignature(pending) === projectKey && pending.writebackBackup !== writebackBackup) {
+      writeJsonAtomic(layout.runtimeSelectionFile, { ...pending, writebackBackup });
+    }
   }
-  return updated;
+  return { ...current, writebackBackup };
 }
 
 function discardStaging(stagingDir, options = {}) {
@@ -352,7 +363,7 @@ function rebuildProjectHtml(projectKey, options = {}) {
 
   try {
     for (const entry of fs.readdirSync(descriptor.dir, { withFileTypes: true })) {
-      if (entry.name === "project.json") continue;
+      if (entry.name === "project.json" || entry.name === "input-selection.json") continue;
       fs.cpSync(
         path.join(descriptor.dir, entry.name),
         path.join(stagingDir, entry.name),
@@ -399,6 +410,7 @@ module.exports = {
   listProjects,
   projectArtifacts,
   publishProject,
+  readProjectBackupSetting,
   readProjectSelection,
   rebuildProjectHtml,
   resolveProjectArtifact,

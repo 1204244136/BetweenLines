@@ -1,5 +1,5 @@
 const { sendJson, sendError, readJson } = require("../http-json");
-const { getActiveProject, readProjectSelection, updateProjectSelection } = require("../../storage/project-store");
+const { getActiveProject, readProjectSelection } = require("../../storage/project-store");
 const { applySpeakerAnnotations, applyTextReplacements } = require("../../ingest/writeback");
 // 写回的行序清单（第 i 行对应下标 i-1）只做形状校验：它是定位线索而不是可信输入，
 // 对不上就按 missed/ambiguous 上报，不参与任何文本决策。
@@ -23,11 +23,7 @@ function createWritebackRoutes({ speaker, importedInputsDir }) {
       const shouldBackup = typeof payload.writebackBackup === "boolean"
         ? payload.writebackBackup
         : (typeof payload.backup === "boolean" ? payload.backup : Boolean(selection.writebackBackup));
-      if (typeof payload.writebackBackup === "boolean" && payload.writebackBackup !== Boolean(selection.writebackBackup)) {
-        try {
-          updateProjectSelection(project.id, (current) => ({ ...current, writebackBackup: shouldBackup }), { snapshotId: project.snapshotId });
-        } catch {}
-      }
+      // 确认框锁定的是本次写入的备份选项。保存长期偏好由项目设置接口负责。
       // 按写回目标列（targetKey）分组：cn 写回主文本，tw 写回参考文本，互不混写。
       const groups = new Map();
       // 行序清单按同一列分组，用于「未改动的行也按行序占住锚点」，见 applyTextReplacements。

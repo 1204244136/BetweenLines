@@ -4,8 +4,10 @@
     const projectAiConfigStorageKey = "translation-compare-ai-project-config-v2:" + (pageMeta.projectKey || "unscoped");
     const aiPromptStorageKey = "translation-compare-ai-prompt-v1:" + (pageMeta.projectKey || "unscoped");
     const writebackBackupStorageKey = "translation-compare-writeback-backup-v1:" + (pageMeta.projectKey || "unscoped");
+    let projectBackup = document.getElementById("projectWritebackBackup")?.getAttribute?.("content");
 
     function getWritebackBackupSetting() {
+      if (projectBackup === "true" || projectBackup === "false") return projectBackup === "true";
       try {
         const stored = localStorage.getItem(writebackBackupStorageKey);
         if (stored !== null) return stored === "true";
@@ -14,6 +16,7 @@
     }
 
     function setWritebackBackupSetting(enabled) {
+      projectBackup = String(enabled);
       try {
         localStorage.setItem(writebackBackupStorageKey, String(enabled));
       } catch {}
@@ -22,7 +25,11 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ writebackBackup: enabled }),
-        }).catch(() => {});
+        }).then(response => {
+          if (!response.ok) throw new Error("设置未保存");
+        }).catch(() => {
+          showToast("未能保存项目的备份设置，本页仍按当前开关写回。重新打开时请核对。", { tone: "watch" });
+        });
       }
     }
 

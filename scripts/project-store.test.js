@@ -13,6 +13,8 @@ const {
   listProjects,
   projectArtifacts,
   publishProject,
+  readProjectSelection,
+  updateProjectSelection,
   rebuildProjectHtml,
   resolveProjectArtifact,
   writeJsonAtomic,
@@ -89,6 +91,30 @@ test("发布不可变快照并通过指针切换活动项目", () => {
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test("项目备份偏好独立于快照，不能覆盖待生成的其他输入或同项目新选的辅助表", (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "betweenlines-settings-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const first = publishProject(prepareStaging(dataDir, "A", "2026-01-01T00:00:00.000Z").dir, { dataDir });
+  const snapshot = resolveProjectArtifact(first.id, "input-selection.json", { dataDir });
+  const original = fs.readFileSync(snapshot);
+  const runtime = path.join(dataDir, "runtime", "input-selection.json");
+  const other = selection(dataDir, "B");
+  writeJsonAtomic(runtime, other);
+  updateProjectSelection(first.id, { writebackBackup: true }, { dataDir });
+  assert.deepEqual(fs.readFileSync(snapshot), original);
+  assert.deepEqual(JSON.parse(fs.readFileSync(runtime)), other);
+  assert.equal(readProjectSelection(first.id, { dataDir }).writebackBackup, true);
+  const same = { ...selection(dataDir, "A"), termTables: ["later.csv"] };
+  writeJsonAtomic(runtime, same);
+  updateProjectSelection(first.id, { writebackBackup: false }, { dataDir });
+  assert.deepEqual(JSON.parse(fs.readFileSync(runtime)), { ...same, writebackBackup: false });
+  assert.deepEqual(fs.readFileSync(snapshot), original);
+  updateProjectSelection(first.id, { writebackBackup: true }, { dataDir });
+  const rebuilt = rebuildProjectHtml(first.id, { dataDir }).project;
+  assert.equal(JSON.parse(fs.readFileSync(resolveProjectArtifact(rebuilt.id, "input-selection.json",
+    { dataDir, snapshotId: rebuilt.snapshotId }))).writebackBackup, true);
 });
 
 test("发布失败时完整保留先前已发布的项目", () => {

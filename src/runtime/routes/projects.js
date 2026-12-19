@@ -119,10 +119,11 @@ function createProjectRoutes({ generation, consoleApiVersion, runningTaskLabel }
       try {
         const payload = await readJson(req);
         const { updateProjectSelection } = require("../../storage/project-store");
-        const updated = updateProjectSelection(projectKey, (current) => ({
-          ...current,
-          ...(typeof payload.writebackBackup === "boolean" ? { writebackBackup: payload.writebackBackup } : {}),
-        }));
+        if (typeof payload?.writebackBackup !== "boolean") {
+          sendJson(res, 400, { ok: false, error: "请提供有效的写回备份设置。" });
+          return true;
+        }
+        const updated = updateProjectSelection(projectKey, { writebackBackup: payload.writebackBackup });
         sendJson(res, 200, {
           ok: true,
           projectKey,

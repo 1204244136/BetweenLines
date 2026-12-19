@@ -1,6 +1,6 @@
 const fs = require("fs");
 const path = require("path");
-const { getActiveProject, resolveProjectArtifact } = require("../storage/project-store");
+const { getActiveProject, resolveProjectArtifact, readProjectBackupSetting } = require("../storage/project-store");
 const { sendError } = require("./http-json");
 
 function createArtifactResponder({ publicDir, speakerOutputDir, injectSessionToken }) {
@@ -47,9 +47,10 @@ function createArtifactResponder({ publicDir, speakerOutputDir, injectSessionTok
       if (!projectKey) throw new Error("工作台尚未生成。");
       const snapshotId = activeProject?.id === projectKey ? activeProject.snapshotId : "";
       const compareHtmlFile = resolveProjectArtifact(projectKey, "translation-compare.html", { snapshotId });
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      const backup = readProjectBackupSetting(projectKey);
       const html = injectSessionToken(fs.readFileSync(compareHtmlFile, "utf8"));
-      res.end(html);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(backup === undefined ? html : html.replace("<head>", `<head><meta id="projectWritebackBackup" content="${backup}">`));
     } catch (error) {
       sendError(res, 404, error);
     }

@@ -51,6 +51,10 @@ test("服务端保存控制台输入选择时沿用项目已保存的备份设�
   const preserved = saveInputSelection(base);
   assert.equal(preserved.selection.writebackBackup, true);
   assert.equal(JSON.parse(fs.readFileSync(preserved.selectionFile, "utf8")).writebackBackup, true);
+  const another = path.join(dataDir, "other.html");
+  fs.writeFileSync(another, "<p>另一项目。</p>");
+  assert.equal(saveInputSelection({ ...base, files: { jp, cn: another } }).selection.writebackBackup, false,
+    "新项目不继承上一次打开项目的开关");
 
   // 其他调用方显式传参时仍然以传参为准。
   assert.equal(saveInputSelection({ ...base, writebackBackup: false }).selection.writebackBackup, false);
