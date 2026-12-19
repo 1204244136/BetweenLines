@@ -63,25 +63,21 @@ function createWritebackRoutes({ speaker, importedInputsDir }) {
     }
     if (req.method === "POST" && pathname === "/api/speaker-export") {
       const payload = await readJson(req);
-      const selection = speaker.readSelection();
-      if (!selection?.files?.source) throw new Error("没有已选择的原文件。");
-      const target = selection.files.parallel || selection.files.source;
       const rows = Array.isArray(payload.rows) ? payload.rows : (payload.row ? [payload.row] : []);
-      const entries = rows
-        .map((row) => ({
-          index: row?.index,
-          speaker: String(row?.speaker || "").trim(),
-          text: String(row?.parallel || row?.source || ""),
-        }))
-        .filter((entry) => entry.speaker && entry.text);
-      if (!entries.length) throw new Error("没有可写回的说话人。");
+      const snapshot = speaker.resolveWriteback(payload, rows);
+      if (!snapshot) {
+        sendError(res, 409, new Error("说话人页面与当前输入或生成结果不一致，请重新生成并打开说话人工作台。"));
+        return true;
+      }
+      const { target, entries, unmatched, rowTexts } = snapshot;
+      if (!entries.length && !unmatched.length) throw new Error("没有可写回的说话人。");
       const shouldBackup = typeof payload.writebackBackup === "boolean"
         ? payload.writebackBackup
-        : (typeof payload.backup === "boolean" ? payload.backup : Boolean(selection?.writebackBackup));
-      const result = await applySpeakerAnnotations(target, entries, {
-        rowTexts: sanitizeRowTexts(payload.rowTexts),
-        backup: shouldBackup,
-      });
+        : payload.backup === true;
+      const result = entries.length
+        ? await applySpeakerAnnotations(target, entries, { rowTexts, backup: shouldBackup })
+        : { updated: 0, skipped: 0, missed: [], ambiguous: [] };
+      result.missed.push(...unmatched);
       // ambiguous 也要如实返回：没写回的行走客户端会当成已写回，把没标注的行从复核视野里抹掉。
       sendJson(res, 200, { ok: true, target, updated: result.updated, skipped: result.skipped, missed: result.missed, ambiguous: result.ambiguous, backup: shouldBackup });
       return true;

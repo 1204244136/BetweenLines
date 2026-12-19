@@ -20,14 +20,13 @@ const {
   validateSpeakerOutput,
 } = require("./speaker-contract");
 
-function makeCacheKey(row = {}, prompt = {}, model = "") {
-  const content = [
-    prompt.version || "v1",
-    model || "default",
-    row.index ?? "",
-    row.sourceText || "",
-    row.parallelText || "",
-  ].join("::");
+function makeCacheKey(row = {}, prompt = {}, connection = {}) {
+  const config = typeof connection === "string" ? { model: connection } : connection;
+  const content = JSON.stringify([
+    "speaker-cache-v2", prompt.version, config.protocol, config.provider, config.baseUrl,
+    config.model || "default", config.reasoningEffort,
+    prompt.messages || buildSpeakerPrompt(row, { attention: row.attention }).messages,
+  ]);
   return crypto.createHash("sha256").update(content, "utf8").digest("hex");
 }
 
@@ -96,7 +95,7 @@ async function inferSpeakerBatch(rows, config = {}, {
 
   const processor = async (row) => {
     const prompt = buildSpeakerPrompt(row, { attention: row.attention });
-    const cacheKey = makeCacheKey(row, prompt, config.model);
+    const cacheKey = makeCacheKey(row, prompt, config);
 
     if (cacheMap.has(cacheKey)) {
       cachedCount += 1;

@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
+const os = require("node:os");
 const path = require("path");
 
 const {
@@ -9,8 +10,61 @@ const {
   makeCacheKey,
   inferSpeakerBatch,
 } = require("../src/workbenches/speaker-attribution/ai/speaker-inference");
-const { clientRowsFor } = require("../src/workbenches/speaker-attribution/build-workbench");
+const { build, clientRowsFor, writeModel } = require("../src/workbenches/speaker-attribution/build-workbench");
+const { selectionFromArgs } = require("../src/workbenches/speaker-attribution/speaker-selection");
 const { buildSpeakerPromptMessages } = require("../src/workbenches/speaker-attribution/ai/speaker-contract");
+
+function mockSpeakerModel(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "betweenlines-speaker-ai-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    const { messages } = JSON.parse(options.body);
+    requests.push({ messages, auth: new Headers(options.headers).get("authorization") });
+    const speaker = messages.at(-1).content.includes("Bob") ? "Bob" : "Alice";
+    const content = JSON.stringify({ status: "confirmed", speaker, evidence: "邻近叙述", confidence: 0.9 });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  return { dir, requests };
+}
+
+test("说话人 CLI 参数及环境变量中的连接密钥只用于请求，不写入产物", async (t) => {
+  const { dir, requests } = mockSpeakerModel(t);
+  const source = path.join(dir, "source.txt");
+  fs.writeFileSync(source, "「はい。」");
+  const previous = process.env.BETWEENLINES_AI_API_KEY;
+  t.after(() => {
+    if (previous === undefined) delete process.env.BETWEENLINES_AI_API_KEY;
+    else process.env.BETWEENLINES_AI_API_KEY = previous;
+  });
+  process.env.BETWEENLINES_AI_API_KEY = "mock-env-secret";
+  for (const key of ["mock-arg-secret", "mock-env-secret"]) {
+    const args = ["--source", source, "--ai", "--protocol", "compatible", "--base-url", "http://127.0.0.1:4317/v1", "--model", "mock"];
+    if (key === "mock-arg-secret") args.push("--api-key", key);
+    const model = await build(selectionFromArgs(args));
+    assert.equal(requests.at(-1)?.auth, "Bearer " + key);
+    const { jsonFile, htmlFile } = writeModel(model, dir);
+    for (const file of [jsonFile, htmlFile]) assert.doesNotMatch(fs.readFileSync(file, "utf8"), /mock-(arg|env)-secret/);
+    assert.equal(Object.hasOwn(model.selection, "ai"), false);
+  }
+});
+
+test("说话人批量缓存只复用相同模型及实际提示，邻近叙述变化后重新判断", async (t) => {
+  const { dir, requests } = mockSpeakerModel(t);
+  const cacheFile = path.join(dir, "cache.json");
+  const config = { protocol: "compatible", baseUrl: "http://127.0.0.1:4317/v1", model: "mock", apiKey: "mock-key" };
+  const run = (who, overrides = {}) => inferSpeakerBatch([{
+    index: 1, sourceText: "「はい。」",
+    context: [{ id: "n", relation: "before", text: who + " said." }, { id: "t", relation: "target", text: "「はい。」" }],
+  }], { ...config, ...overrides }, { cacheFile });
+  assert.equal((await run("Alice")).stats.inferred, 1);
+  assert.equal((await run("Alice", { apiKey: "rotated-key" })).stats.cached, 1);
+  const changed = await run("Bob");
+  assert.equal(changed.stats.inferred, 1);
+  assert.equal(changed.rows[0].prediction.speaker, "Bob");
+  assert.equal((await run("Bob", { baseUrl: "http://127.0.0.1:4318/v1" })).stats.inferred, 1);
+  assert.equal(requests.length, 3);
+});
 
 test("说话人客户端 AI 停止/重启使用运行号隔离旧任务", () => {
   const source = fs.readFileSync(

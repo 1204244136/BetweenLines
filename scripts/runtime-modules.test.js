@@ -8,6 +8,7 @@ const { createRequestSecurity } = require("../src/runtime/request-security");
 const { readJson } = require("../src/runtime/http-json");
 const { createSpeakerRuntime } = require("../src/runtime/speaker-runtime");
 const { createInputRoutes } = require("../src/runtime/routes/inputs");
+const { createWritebackRoutes } = require("../src/runtime/routes/writeback");
 
 function request(headers = {}, method = "POST") {
   return { method, headers: { host: "localhost:8123", ...headers }, socket: { localPort: 8123 } };
@@ -72,6 +73,148 @@ function speakerFixture(t, options = {}) {
   const runtime = createSpeakerRuntime({ runtimeDir: path.join(root, "runtime"), ...options });
   return { root, source, runtime };
 }
+
+async function exportSpeaker(speaker, payload) {
+  const route = createWritebackRoutes({ speaker });
+  const req = jsonStream();
+  req.method = "POST";
+  let status, result;
+  const res = { writeHead(code) { status = code; }, end(body) { result = JSON.parse(body); } };
+  const pending = route(req, res, "/api/speaker-export");
+  req.end(JSON.stringify(payload));
+  assert.equal(await pending, true);
+  return { status, result };
+}
+
+function speakerWritebackFixture(t) {
+  const { root, runtime } = speakerFixture(t);
+  const source = path.join(root, "book");
+  const original = "<html><body><p>「测试。」</p><p>「第二句。」</p></body></html>";
+  fs.mkdirSync(path.join(source, "META-INF"), { recursive: true });
+  fs.writeFileSync(path.join(source, "META-INF", "container.xml"), '<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>');
+  fs.writeFileSync(path.join(source, "content.opf"), '<package><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="ch" href="S1_01-01Chapter2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch"/></spine></package>');
+  fs.writeFileSync(path.join(source, "nav.xhtml"), '<html><body><nav epub:type="toc"><ol><li><a href="S1_01-01Chapter2.xhtml">第1章</a></li></ol></nav></body></html>');
+  fs.writeFileSync(path.join(source, "S1_01-01Chapter2.xhtml"), original);
+  const body = (book) => fs.readFileSync(path.join(book, "S1_01-01Chapter2.xhtml"), "utf8");
+  return { root, runtime, source, original, body };
+}
+
+test("命令行在默认运行目录生成的说话人页面可由控制台验证并写回", async (t) => {
+  const { root, source, body } = speakerWritebackFixture(t);
+  const runtime = createSpeakerRuntime({ runtimeDir: path.join(root, "runtime", "speaker-attribution") });
+  const result = require("node:child_process").spawnSync(process.execPath,
+    [require.resolve("../src/workbenches/speaker-attribution/build-workbench"), "--source", source], {
+      encoding: "utf8", env: { ...process.env, TRANSCOMPARATOR_DATA_DIR: root,
+        BETWEENLINES_SPEAKER_OUTPUT_DIR: "", BETWEENLINES_SPEAKER_PARALLEL: "" },
+    });
+  assert.equal(result.status, 0, result.stderr);
+  const { generationId, analysisKey } = JSON.parse(fs.readFileSync(path.join(runtime.outputDir, "speaker-attribution.json")));
+  const res = await exportSpeaker(runtime, { generationId, analysisKey, row: { index: 1, source: "「测试。」", speaker: "甲" } });
+  assert.equal(res.status, 200);
+  assert.match(body(source), /Speaker:甲/);
+});
+
+test("说话人写回只接受与当前选择、已生成行集和成功生成批次一致的页面", async (t) => {
+  const { root, source, runtime, original, body } = speakerWritebackFixture(t);
+  const other = path.join(root, "other");
+  fs.cpSync(source, other, { recursive: true });
+  const generated = () => JSON.parse(fs.readFileSync(path.join(runtime.outputDir, "speaker-attribution.json"), "utf8"));
+  const row = { index: 1, source: "「测试。」", speaker: "甲" };
+  const page = (model) => ({ generationId: model.generationId, analysisKey: model.analysisKey });
+  runtime.saveSelection({ files: { source } });
+  await runtime.run();
+  assert.equal(generated().rows[0]?.sourceText, row.source);
+  const a = page(generated());
+  runtime.saveSelection({ files: { source: other } });
+  assert.equal((await exportSpeaker(runtime, { ...a, row })).status, 409);
+  await runtime.run();
+  const b = page(generated());
+  assert.equal((await exportSpeaker(runtime, { ...a, rows: [row] })).status, 409);
+  assert.equal((await exportSpeaker(runtime, { row })).status, 409);
+  assert.equal((await exportSpeaker(runtime, { ...b, analysisKey: a.analysisKey, row })).status, 409);
+  assert.equal((await exportSpeaker(runtime, { ...b, row: { ...row, index: 2 } })).status, 409);
+  await runtime.run();
+  assert.equal((await exportSpeaker(runtime, { ...b, row })).status, 409);
+  const current = page(generated());
+  const restarted = createSpeakerRuntime({ runtimeDir: runtime.outputDir });
+  assert.equal(body(other), original);
+  assert.equal((await exportSpeaker(restarted, { ...current, rows: [row] })).result.updated, 1);
+  assert.match(body(other), /Speaker:甲/);
+  assert.equal(body(source), original);
+});
+
+test("说话人重新生成失败后旧页面不能写回，重启也不能解除保护", async (t) => {
+  const { runtime, source, original, body } = speakerWritebackFixture(t);
+  runtime.saveSelection({ files: { source } });
+  await runtime.run();
+  const { generationId, analysisKey } = JSON.parse(fs.readFileSync(path.join(runtime.outputDir, "speaker-attribution.json"), "utf8"));
+  const payload = { generationId, analysisKey, row: { index: 1, source: "「测试。」", speaker: "甲" } };
+  const failing = createSpeakerRuntime({ runtimeDir: runtime.outputDir, build: async () => { throw new Error("模拟失败"); } });
+  await failing.run();
+  assert.equal(failing.status().step, "failed");
+  for (const instance of [failing, createSpeakerRuntime({ runtimeDir: runtime.outputDir })]) {
+    assert.equal((await exportSpeaker(instance, payload)).status, 409);
+  }
+  assert.equal(body(source), original);
+});
+
+test("双语说话人单行写回核实已生成目标及内容，只标注当前对照文件", async (t) => {
+  const { root, source, runtime, original, body } = speakerWritebackFixture(t);
+  const parallel = path.join(root, "parallel");
+  fs.cpSync(source, parallel, { recursive: true });
+  runtime.saveSelection({ files: { source, parallel } });
+  await runtime.run();
+  const file = path.join(runtime.outputDir, "speaker-attribution.json");
+  const model = JSON.parse(fs.readFileSync(file, "utf8"));
+  const { generationId, analysisKey } = model;
+  const row = { index: 1, source: "「测试。」", parallel: "「测试。」", speaker: "甲" };
+  assert.equal(model.rows[0]?.parallelText, row.parallel);
+  assert.equal((await exportSpeaker(runtime, { generationId, analysisKey, row: { ...row, parallel: "「第二句。」" } })).status, 409);
+  fs.writeFileSync(file, JSON.stringify({ ...model, selection: { files: { source } } }));
+  assert.equal((await exportSpeaker(runtime, { generationId, analysisKey, row })).status, 409);
+  assert.equal(body(parallel), original);
+  fs.writeFileSync(file, JSON.stringify(model));
+  assert.equal((await exportSpeaker(runtime, { generationId, analysisKey, row })).result.updated, 1);
+  assert.match(body(parallel), /Speaker:甲/);
+  assert.equal(body(source), original);
+});
+
+test("双语批量写回不把未配对的原文当成目标文本，仍写入同批其他匹配行", async (t) => {
+  const { root, source, runtime, original, body } = speakerWritebackFixture(t);
+  const parallel = path.join(root, "parallel");
+  fs.cpSync(source, parallel, { recursive: true });
+  const file = path.join(parallel, "S1_01-01Chapter2.xhtml");
+  fs.writeFileSync(file, original.replace("<p>「第二句。」</p>", ""));
+  runtime.saveSelection({ files: { source, parallel } });
+  await runtime.run();
+  const { generationId, analysisKey, rows } = JSON.parse(fs.readFileSync(path.join(runtime.outputDir, "speaker-attribution.json"), "utf8"));
+  assert.equal(rows.length, 2);
+  const payload = rows.map((row) => ({ index: row.index, source: row.sourceText, parallel: row.parallelText, speaker: "甲" }));
+  const { status, result } = await exportSpeaker(runtime, { generationId, analysisKey, rows: payload });
+  assert.equal(status, 200);
+  assert.equal(result.updated, 1);
+  assert.deepEqual(result.missed.map((row) => row.index), [2]);
+  assert.equal(body(source), original);
+});
+
+test("生成期间切换说话人输入不会发布先前的结果或覆盖新选择", async (t) => {
+  let finish;
+  const { root, source, runtime } = speakerFixture(t, {
+    build: () => new Promise((resolve) => { finish = resolve; }),
+    write: () => assert.fail("切换输入后不能发布旧页面"),
+  });
+  const other = path.join(root, "other.txt");
+  fs.copyFileSync(source, other);
+  runtime.saveSelection({ files: { source } });
+  const pending = runtime.run();
+  await Promise.resolve();
+  runtime.saveSelection({ files: { source: other } });
+  finish({ rows: [] });
+  await pending;
+  assert.equal(runtime.status().step, "failed");
+  assert.match(runtime.status().error, /输入已切换/);
+  assert.equal(runtime.readSelection().files.source, other);
+});
 
 test("说话人任务可独立生成、阻止重入且不影响另一实例", async (t) => {
   let finish;

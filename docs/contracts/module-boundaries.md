@@ -79,6 +79,8 @@ Pandoc 与内置 spine 路径共用 ingest 正文准入，说话人构建也使�
 
 ## 说话人工作台边界
 
+- `build-workbench.js` 仅在推断时使用 `selection.ai`。输出模型的 `selection` 排除整个连接对象，生成 JSON 和 HTML 均不得写入 API Key。命令行推断缓存键使用 `speaker-cache-v2`、提示版本、协议、提供商、地址、模型、推理档位及实际消息（含上下文、候选和对齐证据），不包含密钥。旧键不得复用。重新生成更换 `generationId`，说话人本地记录仍使用稳定的 `analysisKey`。
+
 - 待判断行只提取 `「…」` 或 `『…』` 中的完整发话，不按内部标点拆分；叙述仅供上下文。完整发话生产预对齐最多 `1:1`，同段落合并仅在显式启用 `allowMergedParallel` 的诊断中允许，生产构建不得开启。
 - 单语/双语模式裁剪、原文准入与持久化对齐摘要遵守 [文本输入与对齐契约](text-input-alignment.md)，产物隔离遵守 [项目存储契约](project-storage-writeback.md)。对齐或注意力的启发式分数不能解释为判断正确率。
 

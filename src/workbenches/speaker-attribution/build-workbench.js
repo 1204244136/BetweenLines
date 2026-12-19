@@ -1,4 +1,5 @@
 const fs = require("fs");
+const { randomUUID } = require("node:crypto");
 const path = require("path");
 const {
   readInputText,
@@ -184,8 +185,9 @@ async function build(selection, options = {}) {
     alignment.sourceCount = source.units.length;
   }
 
+  const { ai, ...inputSelection } = selection;
   const resolvedSelection = {
-    ...selection,
+    ...inputSelection,
     sourceLang: source.language,
     // 单语模式没有对照文本：parallel 相关键不进入快照，也不参与分析签名。
     files: bilingual ? { ...selection.files } : { source: selection.files.source },
@@ -200,10 +202,10 @@ async function build(selection, options = {}) {
     { bilingual },
   );
   const attentionPlan = buildAttentionPlan(rows);
-  if (selection.ai?.enabled) {
-    await inferSpeakerBatch(rows, selection.ai, {
-      concurrency: selection.ai.concurrency,
-      cacheFile: selection.ai.cacheFile,
+  if (ai?.enabled) {
+    await inferSpeakerBatch(rows, ai, {
+      concurrency: ai.concurrency,
+      cacheFile: ai.cacheFile,
       signal: options.signal,
       onProgress: options.onProgress,
     });
@@ -231,6 +233,7 @@ async function build(selection, options = {}) {
     schemaVersion: 2,
     analysisType: selection.analysisType,
     analysisKey,
+    generationId: randomUUID(),
     generatedAt: new Date().toISOString(),
     selection: resolvedSelection,
     sourceParagraphCount: source.paragraphs.length,
@@ -315,6 +318,8 @@ function renderHtml(model) {
 
   const pageMeta = {
     analysisKey: model.analysisKey,
+    generationId: model.generationId,
+    projectKey: shortHash(JSON.stringify([model.selection.files.source, model.selection.files.parallel || ""])),
     bilingual,
     generatedAt,
     sourceLineCount: model.sourceLineCount,
@@ -472,8 +477,16 @@ ${assets.workbenchClient}
 
 async function main(argv = process.argv.slice(2)) {
   const selection = selectionFromArgs(argv);
+  const runtime = outputDir === path.join(storageLayout().runtimeDir, "speaker-attribution");
+  const selectionFile = path.join(outputDir, "input-selection.json");
+  const currentInput = () => fs.existsSync(selectionFile) ? fs.readFileSync(selectionFile, "utf8") : null;
+  const previous = runtime ? currentInput() : null;
   const model = await build(selection);
+  if (runtime && currentInput() !== previous) throw new Error("生成期间控制台输入已切换，请重新生成说话人工作台。");
   writeModel(model);
+  if (runtime) {
+    writeJsonAtomic(selectionFile, { files: model.selection.files, generationId: model.generationId, analysisKey: model.analysisKey });
+  }
   console.log(`Speaker workbench: ${path.join(outputDir, "speaker-attribution.html")}`);
   console.log(`Mode: ${selection.mode}; source lines: ${model.sourceLineCount}; rows: ${model.rows.length}`);
   if (selection.mode === "bilingual") console.log(`Pre-alignment: ${model.alignment.version}`);

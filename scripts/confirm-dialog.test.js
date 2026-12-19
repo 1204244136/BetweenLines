@@ -208,14 +208,15 @@ test("翻译弹窗和请求等待期间更新的建议不会被误标为已写�
   }
 });
 
-function createSpeakerFixture(apiResponses = { "/api/speaker-export": { ok: true, updated: 1, missed: [], ambiguous: [] } }, rowCount = 1) {
+function createSpeakerFixture(apiResponses = { "/api/speaker-export": { ok: true, updated: 1, missed: [], ambiguous: [] } }, rowCount = 1,
+  { storage = storageFixture(), source = "source.txt", analysisKey = "confirm-test" } = {}) {
   const model = {
-    analysisKey: "confirm-test", sourceLineCount: rowCount, parallelLineCount: 0, generatedAt: "2026-01-01T00:00:00.000Z",
-    selection: { mode: "monolingual", files: { source: "source.txt" } },
+    analysisKey, generationId: "generation-" + analysisKey, sourceLineCount: rowCount, parallelLineCount: 0, generatedAt: "2026-01-01T00:00:00.000Z",
+    selection: { mode: "monolingual", files: { source } },
     alignment: { version: "none", unmatchedSource: 0, unmatchedParallel: 0, lowConfidence: 0 },
     rows: Array.from({ length: rowCount }, (_, index) => ({ id: "line-" + (index + 1), index: index + 1, source: { text: "「谁在说话？" + (index + 1) + "」" }, parallel: [], context: [], alignment: { status: "source-only", relation: "1:0", score: 1 }, prediction: { speaker: "甲", confidence: 0.9, evidence: "上下文", status: "confirmed" } })),
   };
-  return createClientFixture(renderHtml(model), storageFixture(), {
+  return createClientFixture(renderHtml(model), storage, {
     manualConfirm: true, strictIds: true,
     apiResponses,
     confirm() { throw new Error("说话人写回不得使用原生弹窗"); },
@@ -227,6 +228,31 @@ function clickSpeakerRow(ui, button) {
     target: { closest(selector) { return selector === 'button[data-action="writeback-row"]' ? button : null; } },
   });
 }
+
+test("说话人备份开关按输入文件隔离，同一项目重新生成后沿用设置", async () => {
+  const storage = storageFixture({ "between-lines:speaker-writeback-backup-v1": "true" });
+  const open = (source, analysisKey) => createSpeakerFixture(undefined, 1, { storage, source, analysisKey });
+  const a = open("a.txt", "a");
+  const toggle = a.element("speakerWritebackBackup");
+  assert.equal(toggle.checked, false);
+  toggle.checked = true;
+  await toggle.dispatch("change");
+  const b = open("b.txt", "b");
+  assert.equal(b.element("speakerWritebackBackup").checked, false);
+  await b.element("speakerWritebackBackup").dispatch("change");
+  assert.equal(open("a.txt", "a-rebuilt").element("speakerWritebackBackup").checked, true);
+  for (const [ui, enabled, key] of [[a, true, "a"], [b, false, "b"]]) {
+    const pending = ui.element("speakerBatchAdopt").dispatch("click");
+    await ui.settle();
+    assert.match(ui.element("genericConfirmMessage").textContent, enabled ? /已开启自动备份/ : /未开启自动备份/);
+    await ui.element("genericConfirmOk").dispatch("click");
+    await pending;
+    await ui.settle();
+    assert.equal(ui.posts[0].body.writebackBackup, enabled);
+    assert.equal(ui.posts[0].body.analysisKey, key);
+    assert.equal(ui.posts[0].body.generationId, "generation-" + key);
+  }
+});
 
 test("说话人单行请求附带最多 32 行后文，但只标注批准的一行", async () => {
   const ui = createSpeakerFixture(undefined, 80);
@@ -240,6 +266,8 @@ test("说话人单行请求附带最多 32 行后文，但只标注批准的一�
   const writes = ui.posts.filter(post => post.url === "/api/speaker-export");
   assert.equal(writes.length, 1);
   assert.equal(writes[0].body.row.index, 2);
+  assert.equal(writes[0].body.analysisKey, "confirm-test");
+  assert.equal(writes[0].body.generationId, "generation-confirm-test");
   assert.deepEqual(writes[0].body.rowTexts, Array.from({ length: 34 }, (_, index) => `「谁在说话？${index + 1}」`));
   assert.equal(Object.prototype.hasOwnProperty.call(writes[0].body, "rows"), false);
 });

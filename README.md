@@ -180,6 +180,8 @@ npm run layout -- --project=<projectKey>
 
 说话人工作台也可在生成时启用模型推断：添加 `--ai --protocol compatible --base-url <接口地址> --model <模型>`，API Key 可通过 `BETWEENLINES_AI_API_KEY` 设置。`--protocol` 支持 `local`、`claude`、`compatible`，可选 `--provider` 仅用于命名供应商；启用后会调用配置的模型，未添加 `--ai` 时只生成待判断工作台。
 
+新生成的说话人结果 JSON 不保存模型连接配置。旧版通过 `--ai` 生成的 JSON 可能含有 API Key，分享前请检查已有副本。使用 `--cache-file` 时，发话上下文、候选证据或模型端点发生变化会重新推断，首次升级后不会命中旧版缓存。
+
 配合 `index-X` 项目时，可使用同级 `../index-X`，或用 `INDEX_X_DIR` 指定位置，脚本可按作品编号发现输入；普通文件输入不要求使用该项目的命名方式。正文按章节与结构边界提取。若旧结果混入非正文、缺少开头，或两种语言从不同情节开始，需要重新生成；仅刷新或应用布局不会修复既有对齐。
 
 若 Pandoc 不在 `PATH` 中，设置 `PANDOC_BIN` 指向 `pandoc.exe`。运行时数据目录可通过 `TRANSCOMPARATOR_DATA_DIR` 覆盖。

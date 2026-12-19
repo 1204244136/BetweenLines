@@ -18,7 +18,9 @@
   const { showToast } = createToastCenter();
   const { askConfirm } = createConfirmDialog({ showToast });
   const storageKey = String(window.speakerStorageKey || "between-lines:speaker-attribution");
-  const speakerBackupStorageKey = "between-lines:speaker-writeback-backup-v1";
+  const pageMeta = window.speakerPageMeta || {};
+  const writebackIdentity = { analysisKey: pageMeta.analysisKey, generationId: pageMeta.generationId };
+  const speakerBackupStorageKey = "between-lines:speaker-writeback-backup-v2:" + pageMeta.projectKey;
   function getSpeakerWritebackBackup() {
     try {
       const stored = localStorage.getItem(speakerBackupStorageKey);
@@ -26,7 +28,6 @@
     } catch {}
     return false;
   }
-  const pageMeta = window.speakerPageMeta || {};
   const statusLabels = {
     "needs-review": "待确认",
     confirmed: "已确认",
@@ -506,7 +507,7 @@
       const response = await apiFetch("/api/speaker-export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rows, rowTexts, writebackBackup: backup }),
+        body: JSON.stringify({ ...writebackIdentity, rows, rowTexts, writebackBackup: backup }),
       });
       const result = await response.json();
       if (!response.ok || !result.ok) throw new Error(result.error || "批量写回失败");
@@ -538,7 +539,7 @@
         (changedSpeakers
           ? `已写回 ${written} 行已确认版本；${changedSpeakers} 行说话人后来已更新，当前版本仍待写回。`
           : `已写回 ${written} 行说话人。`)
-          + (missedIndexes.size ? ` ${missedIndexes.size} 行未写入（原文件中定位不到或多处同段），仍留在复核视野里。` : ""),
+          + (missedIndexes.size ? ` ${missedIndexes.size} 行未写入，仍留在复核视野里。${unwritten[0]?.reason || ""}` : ""),
         missedIndexes.size || changedSpeakers ? { tone: "watch", durationMs: 12000 } : { tone: "success" },
       );
       if (btn) {
@@ -692,6 +693,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          ...writebackIdentity,
           row: entry,
           rowTexts,
           writebackBackup: backup,
