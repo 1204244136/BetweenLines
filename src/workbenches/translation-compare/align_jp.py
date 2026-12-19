@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sys
@@ -314,7 +315,8 @@ def validate_alignment_groups(groups: list[dict], jp_count: int, pivot_count: in
 
 def main() -> None:
     report_progress(9, "加载段落数据")
-    data = json.loads(PARAGRAPHS.read_text(encoding="utf-8"))
+    paragraph_bytes = PARAGRAPHS.read_bytes()
+    data = json.loads(paragraph_bytes)
     jp = data["jp"]
     comparison_mode = data.get("comparisonMode", "trilingual")
     pivot_lang = "cn" if comparison_mode == "bilingual" else PIVOT_LANG
@@ -352,6 +354,7 @@ def main() -> None:
     groups = align_groups(jp_vecs, pivot_vecs)
     result = {
         "model": MODEL_NAME,
+        "paragraphsSha256": hashlib.sha256(paragraph_bytes).hexdigest(),
         "pivotLang": pivot_lang,
         "comparisonMode": comparison_mode,
         "device": device,

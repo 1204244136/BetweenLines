@@ -54,6 +54,8 @@
 
 ## 对齐产物与展示标签
 
+- Python 对实际参与对齐的 `paragraphs.json` 字节计算 SHA-256，写入 `jp-align.json` 的 `paragraphsSha256`。新构建先核对输入项目身份、段落文件摘要、当前重新提取的完整段落、模式与计数，再校验原文和技术 pivot 区间从零开始连续覆盖到末尾。组装使用同一份已校验数据，输出行逐行与原文对照。任何不符都在写出工作台或发布前失败。旧对齐中间文件缺少摘要时须重跑对齐。历史快照只应用布局时仍按已发布的行渲染，无需补摘要。
+
 - `align_jp.py` 负责跨语言语义对齐。移动仅允许 `1:1`、`1:2`、`1:0`、`0:1`，保证每个输出行最多一段原文；非原文侧可拆段。搜索带至少覆盖两侧段数差（`max(SEARCH_WINDOW, |pivot-jp| + BAND_MARGIN)`），避免书末集中多出的段落把正确对角线挤出窗口；输出组必须首尾相接、不得回退，`2:2` 换序组不再生成，落盘前由 `validate_alignment_groups` 拒绝区间不连续、原文多段一行或未覆盖全部段落的组。双语模式的技术 pivot 固定为 `cn`。
 - `jp-align.json` 的 `groups` 是唯一对齐数据，组内区间用 `pivotStart` / `pivotEnd`。旧快照中原文与目标段数相等的多原文组可拆为 `1:1`；原文段数更多时拒绝构建，并要求重新运行 `npm run align:jp`。
 - 三语构建对齐两份非原文；双语构建直接以非原文段落作为技术 pivot 单元。不得恢复没有 reuse tracking 的 naive paragraph-number fallback，也不得让 semantic groups 与 fallback 重复使用同一原文长段。

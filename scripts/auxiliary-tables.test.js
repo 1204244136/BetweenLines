@@ -88,13 +88,17 @@ test("构建时显式空选择屏蔽档案与环境表，非空选择在所有�
   }
 });
 
-test("真实构建入口使用生成前选表，空数组不被环境或档案补入", () => {
+test("真实构建入口使用生成前选表，空数组不被环境或档案补入", async () => {
   for (const enabled of [false, true]) {
     const output = fs.mkdtempSync(path.join(dir, "build-"));
     const chosen = selection({ termTables: enabled ? [terms] : [], speechTables: enabled ? [habits] : [] });
     const selectionFile = path.join(output, "input-selection.json");
     fs.writeFileSync(selectionFile, JSON.stringify(chosen), "utf8");
+    const paragraphs = JSON.stringify(await require("./text-utils").loadParagraphs(chosen));
+    fs.writeFileSync(path.join(output, "paragraphs.json"), paragraphs);
     fs.writeFileSync(path.join(output, "jp-align.json"), JSON.stringify({
+      paragraphsSha256: require("node:crypto").createHash("sha256").update(paragraphs).digest("hex"),
+      comparisonMode: "bilingual", counts: { jp: 1, cn: 1 },
       pivotLang: "cn", groups: [{ jpStart: 0, jpEnd: 1, pivotStart: 0, pivotEnd: 1, score: 1, relation: "1:1" }],
     }), "utf8");
     const result = spawnSync(process.execPath, [path.join(__dirname, "../src/workbenches/translation-compare/build-compare.js")], {

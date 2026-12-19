@@ -1,6 +1,44 @@
 const fs = require("fs");
 const path = require("path");
+const { createHash } = require("node:crypto");
+const { isDeepStrictEqual } = require("node:util");
 const { resolveBuildOutputDir } = require("../../core/storage-layout");
+const { projectSignature } = require("../../core/project-context");
+
+function readAlignment() {
+  const file = path.join(resolveBuildOutputDir(), "jp-align.json");
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+}
+
+// 只在新构建时校验。历史快照的布局更新使用已发布的行，不重新解释旧对齐数据。
+function verifiedAlignment(selection, paragraphs) {
+  const dir = resolveBuildOutputDir();
+  const data = readAlignment();
+  const exported = path.join(dir, "paragraphs.json");
+  const selected = path.join(dir, "input-selection.json");
+  const invalid = () => { throw new Error("输入或对齐结果已变化、缺失或未覆盖全部段落，请重新运行 npm run align:jp 后再构建。"); };
+  if (!data || !fs.existsSync(exported) || !fs.existsSync(selected)) invalid();
+  const raw = fs.readFileSync(exported);
+  if (data.paragraphsSha256 !== createHash("sha256").update(raw).digest("hex")
+    || !isDeepStrictEqual(paragraphs, JSON.parse(raw))
+    || projectSignature(selection) !== projectSignature(JSON.parse(fs.readFileSync(selected, "utf8")))) invalid();
+  const pivot = data.pivotLang;
+  if (data.comparisonMode !== paragraphs.comparisonMode || !["cn", "tw"].includes(pivot)
+    || !paragraphs[pivot] || data.counts?.jp !== paragraphs.jp.length
+    || data.counts?.[pivot] !== paragraphs[pivot].length || !Array.isArray(data.groups)) invalid();
+  let jp = 0;
+  let target = 0;
+  for (const group of data.groups) {
+    if (group?.jpStart !== jp || group.pivotStart !== target
+      || !Number.isSafeInteger(group.jpEnd) || !Number.isSafeInteger(group.pivotEnd)
+      || group.jpEnd < jp || group.jpEnd > jp + 1 || group.pivotEnd < target
+      || (group.jpEnd === jp && group.pivotEnd === target)) invalid();
+    jp = group.jpEnd;
+    target = group.pivotEnd;
+  }
+  if (jp !== paragraphs.jp.length || target !== paragraphs[pivot].length) invalid();
+  return data;
+}
 
 function pivotRangeOf(group) {
   // jp-align.json 现在只写 pivotStart/pivotEnd；旧快照仍带 twStart/twEnd 别名。
@@ -23,11 +61,8 @@ function assertSingleJpParagraphGroups(groups) {
   return groups;
 }
 
-function loadJpGroupAlignmentList(jp) {
-  const alignFile = path.join(resolveBuildOutputDir(), "jp-align.json");
-  if (!fs.existsSync(alignFile)) return [];
-
-  const data = JSON.parse(fs.readFileSync(alignFile, "utf8"));
+function loadJpGroupAlignmentList(jp, data = readAlignment()) {
+  if (!data) return [];
   const groups = (data.groups || [])
     .map((group) => ({ group, range: pivotRangeOf(group) }))
     .filter(({ range }) => range.start != null && range.end != null)
@@ -64,13 +99,9 @@ function loadJpGroupAlignmentList(jp) {
   return groups;
 }
 
-function loadJpPivotLang(comparisonMode = "trilingual") {
+function loadJpPivotLang(comparisonMode = "trilingual", data = readAlignment()) {
   if (comparisonMode === "bilingual") return "cn";
-  const alignFile = path.join(resolveBuildOutputDir(), "jp-align.json");
-  if (!fs.existsSync(alignFile)) return "tw";
-
-  const data = JSON.parse(fs.readFileSync(alignFile, "utf8"));
-  return data.pivotLang || "tw";
+  return data?.pivotLang || "tw";
 }
 
-module.exports = { loadJpGroupAlignmentList, loadJpPivotLang, assertSingleJpParagraphGroups };
+module.exports = { loadJpGroupAlignmentList, loadJpPivotLang, assertSingleJpParagraphGroups, verifiedAlignment };

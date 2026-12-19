@@ -176,6 +176,8 @@ npm run layout -- --project=<projectKey>
 
 `align:jp` 已包含段落导出，完整流程无需先单独运行 `export:paragraphs`。`layout` 只重新渲染翻译项目的页面，不重新读取源文本或对齐；说话人工作台需要重新运行 `build:speaker`。`check:gpu` 是 `check:accelerator` 的兼容别名。工具的职责、输入和副作用见 [覆盖登记](docs/contracts/documentation-tools.md)。
 
+如果对齐后更换了输入、正文有改动，或旧对齐文件缺少段落摘要，构建会停止。请在控制台重新生成，或执行 `npm run align:jp && npm run build`。已发布的项目仍可单独应用布局。
+
 说话人工作台也可在生成时启用模型推断：添加 `--ai --protocol compatible --base-url <接口地址> --model <模型>`，API Key 可通过 `BETWEENLINES_AI_API_KEY` 设置。`--protocol` 支持 `local`、`claude`、`compatible`，可选 `--provider` 仅用于命名供应商；启用后会调用配置的模型，未添加 `--ai` 时只生成待判断工作台。
 
 配合 `index-X` 项目时，可使用同级 `../index-X`，或用 `INDEX_X_DIR` 指定位置，脚本可按作品编号发现输入；普通文件输入不要求使用该项目的命名方式。正文按章节与结构边界提取。若旧结果混入非正文、缺少开头，或两种语言从不同情节开始，需要重新生成；仅刷新或应用布局不会修复既有对齐。

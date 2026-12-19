@@ -311,7 +311,7 @@ function splitPivotGroupsAtSourceBoundaries(groups, jpPivotGroups, pivotLang) {
   return result;
 }
 
-function alignRows(cn, tw, jp, comparisonMode = "trilingual") {
+function alignRows(cn, tw, jp, comparisonMode = "trilingual", alignment) {
   const bilingual = comparisonMode === "bilingual";
   // 双语模式只有一份译文：不伪造 cn↔tw 对齐组，每个主文本段落直接作为技术 pivot 单元。
   const rawCnTw = bilingual
@@ -332,8 +332,8 @@ function alignRows(cn, tw, jp, comparisonMode = "trilingual") {
         twStart: group.right[0]?.sourceIndex ?? null,
         twEnd: group.right.length ? group.right[group.right.length - 1].sourceIndex + 1 : null,
       }));
-  const pivotLang = loadJpPivotLang(comparisonMode);
-  const jpGroups = loadJpGroupAlignmentList(jp);
+  const pivotLang = loadJpPivotLang(comparisonMode, alignment);
+  const jpGroups = loadJpGroupAlignmentList(jp, alignment);
   const jpPivotGroups = jpGroups.filter((group) => group.pivotStart !== group.pivotEnd);
   const cnTw = bilingual
     ? rawCnTw

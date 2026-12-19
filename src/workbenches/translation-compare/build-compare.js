@@ -11,7 +11,7 @@ const { reportProgress } = require("../../core/progress");
 const { createPresetTools } = require("./ai-presets");
 const { resolveModelOptions, restorableModelOptions } = require("./model-options");
 const { alignLegacyNotes, alignNotesByIndex } = require("./notes-recovery");
-const { assertSingleJpParagraphGroups } = require("./alignment-artifact");
+const { assertSingleJpParagraphGroups, verifiedAlignment } = require("./alignment-artifact");
 const { alignRows } = require("./row-alignment");
 const { rowFieldsFor, exportRows, workbenchClientRows, toCsv } = require("./row-output");
 const { makeHtml, readWorkbenchAssets } = require("./render-workbench");
@@ -25,7 +25,11 @@ async function main() {
   const comparisonMode = selection.comparisonMode === "bilingual" ? "bilingual" : "trilingual";
   const paragraphs = await loadParagraphs(selection);
   reportProgress(28, comparisonMode === "bilingual" ? "整理原文与译文段落" : "合并非原文对齐组");
-  const rows = alignRows(paragraphs.cn, paragraphs.tw || [], paragraphs.jp, comparisonMode);
+  const alignment = verifiedAlignment(selection, paragraphs);
+  const rows = alignRows(paragraphs.cn, paragraphs.tw || [], paragraphs.jp, comparisonMode, alignment);
+  if (rows.length !== paragraphs.jp.length || rows.some((row, index) => row.jp !== paragraphs.jp[index].text)) {
+    throw new Error("比较行未按顺序完整覆盖原文段落，请重新运行 npm run align:jp。");
+  }
   reportProgress(58, "整理比较行", rows.length, rows.length);
   const scopedSelection = { ...selection, comparisonMode };
   const projectContext = createProjectContext(scopedSelection, rows);

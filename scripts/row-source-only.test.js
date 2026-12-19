@@ -27,6 +27,45 @@ function group(jpStart, jpEnd, pivotStart, pivotEnd, score = -0.26) {
   return { jpStart, jpEnd, pivotStart, pivotEnd, score, relation: `${jpEnd - jpStart}:${pivotEnd - pivotStart}` };
 }
 
+test("发布前拒绝过期段落、覆盖缺口和错位对齐，不写出残缺比较行", async (t) => {
+  const { spawnSync } = require("node:child_process");
+  const { createHash } = require("node:crypto");
+  const { loadParagraphs } = require("../src/ingest/text-utils");
+  const { validateSelection } = require("../src/ingest/input-selection");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "betweenlines-alignment-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = (name) => path.join(directory, name);
+  const source = "「第一段です。」\n\n「第二段です。」";
+  fs.writeFileSync(file("jp.txt"), source);
+  fs.writeFileSync(file("cn.txt"), "「这是第一段。」\n\n「这是第二段。」");
+  const selection = validateSelection({ comparisonMode: "bilingual", files: { jp: file("jp.txt"), cn: file("cn.txt") } });
+  fs.writeFileSync(file("input-selection.json"), JSON.stringify(selection));
+  const raw = JSON.stringify(await loadParagraphs(selection));
+  fs.writeFileSync(file("paragraphs.json"), raw);
+  const alignment = { comparisonMode: "bilingual", pivotLang: "cn", counts: { jp: 2, cn: 2 },
+    paragraphsSha256: createHash("sha256").update(raw).digest("hex"),
+    groups: [group(0, 1, 0, 1), group(1, 2, 1, 2)] };
+  function run(overrides = {}) {
+    fs.writeFileSync(file("jp-align.json"), JSON.stringify({ ...alignment, ...overrides }));
+    const result = spawnSync(process.execPath, [require.resolve("../src/workbenches/translation-compare/build-compare")], {
+      encoding: "utf8", env: { ...process.env, TRANSCOMPARATOR_OUTPUT_DIR: directory,
+        TRANSCOMPARATOR_SELECTION_FILE: file("input-selection.json"), TRANSCOMPARATOR_DATA_DIR: directory,
+        TRANSCOMPARATOR_JP_FILE: "", TRANSCOMPARATOR_CN_FILE: "", TRANSCOMPARATOR_TW_FILE: "" },
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /align:jp/);
+    assert.equal(fs.existsSync(file("translation-compare.html")), false);
+  }
+  for (const changed of ["「追加。」\n\n" + source, source.split("\n")[0], source.replace("第一", "変更")]) {
+    fs.writeFileSync(file("jp.txt"), changed);
+    run();
+  }
+  fs.writeFileSync(file("jp.txt"), source);
+  run({ paragraphsSha256: "old" });
+  run({ groups: alignment.groups.slice(0, 1) });
+  run({ groups: [group(0, 1, 1, 2), group(1, 2, 0, 1)] });
+});
+
 for (const [mode, pivotLang] of [["bilingual", "cn"], ["trilingual", "cn"], ["trilingual", "tw"]]) {
   test(`${mode}/${pivotLang} 保留开头、中间、结尾连续的原文独有段落`, () => {
     const jp = paragraphs(["原文开头甲。", "原文开头乙。", "原文匹配甲。", "原文中间。", "原文匹配乙。", "原文结尾甲。", "原文结尾乙。"], "jp");
