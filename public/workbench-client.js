@@ -4155,19 +4155,25 @@
           // 标成已确认会让它们从复核视野里消失。
           const unwrittenIds = new Set([...(Array.isArray(result.missed) ? result.missed : []), ...(Array.isArray(result.ambiguous) ? result.ambiguous : [])]
             .map((item) => String(item?.index)));
-          const writtenEntries = entries.filter((entry) => !unwrittenIds.has(String(entry.id)));
+          const outcomes = Array.isArray(result.targetResults) ? result.targetResults : [];
+          const written = new Set(outcomes.flatMap(file => file.writtenIds.map(id => file.key + ":" + id)));
+          const writtenEntries = entries.filter((entry) => outcomes.length
+            ? written.has(entry.targetKey + ":" + entry.id) : !unwrittenIds.has(String(entry.id)));
           const changed = markMatchingWrittenEntries(writtenEntries);
           applyFilters({ reset: false });
           const missedCount = (Array.isArray(result.missed) ? result.missed.length : 0);
           const ambiguousCount = (Array.isArray(result.ambiguous) ? result.ambiguous.length : 0);
           const writtenTo = writebackTargetNames(result.targets || (result.target ? [result.target] : []));
+          const failedTargets = outcomes.filter(file => file.error);
           const unwrittenNote = [
-            missedCount ? missedCount + " 处未能在原文件中定位" : "",
-            ambiguousCount ? ambiguousCount + " 处在原文件中有多处同段、未写入" : "",
+            missedCount ? missedCount + " 处未完整写入" : "",
+            ambiguousCount ? ambiguousCount + " 处定位或标记冲突" : "",
+            ...failedTargets.map(file => writebackTargetNames([file.target]) + " 写入失败：" + file.error),
+            result.ambiguous?.[0]?.reason || "",
           ].filter(Boolean).join("；");
           const changedNote = changed ? " " + changed + " 行修改结果后来已更新，未自动确认当前版本。" : "";
-          const tone = (changed || unwrittenNote || result.importedCopy) ? "watch" : "success";
-          const backupNote = result.backup ? " 已生成 .bak 备份。" : "";
+          const tone = failedTargets.length ? "error" : (changed || unwrittenNote || result.importedCopy) ? "watch" : "success";
+          const backupNote = result.backup && result.updated ? " 已生成 .bak 备份。" : "";
           showToast((unwrittenNote
             ? "已写回 " + result.updated + " 处修改；" + unwrittenNote + "，这些行未标记为已确认。"
             : "已写回 " + result.updated + " 处修改。") + (writtenTo ? " 写入：" + writtenTo : "") + backupNote + changedNote + importedCopyHint(result), { tone, durationMs: 15000 });

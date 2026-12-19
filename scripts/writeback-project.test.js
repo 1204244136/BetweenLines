@@ -7,7 +7,8 @@ const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "writeback-project-test-")
 process.env.TRANSCOMPARATOR_DATA_DIR = dataDir;
 const store = require("../src/storage/project-store");
 const { createServer, host } = require("../src/runtime/input-server");
-const { createWorkbench } = require("./workbench-fixture");
+const { createWorkbench, createClientFixture, toastMessages } = require("./workbench-fixture");
+const { makeHtml } = require("./build-compare");
 test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
 function publish(name, rowsSignature = name) {
@@ -25,6 +26,93 @@ function publish(name, rowsSignature = name) {
   }
   return { target, project: store.publishProject(staging.dir) };
 }
+
+test("三语批量写回在所有目标校验通过前不落盘，缺列时不猜写", async (t) => {
+  const source = path.join(dataDir, "first.txt");
+  const second = path.join(dataDir, "second.md");
+  fs.writeFileSync(source, "译文。");
+  fs.writeFileSync(second, "譯文。");
+  const staging = store.createProjectStaging({ comparisonMode: "trilingual", inputMode: "document",
+    files: { jp: path.join(dataDir, "jp.txt"), cn: source, tw: second } });
+  fs.writeFileSync(path.join(staging.dir, "translation-compare.json"), JSON.stringify({
+    project: { projectKey: staging.projectKey, rowsSignature: "multi" }, rows: [],
+  }));
+  for (const name of store.projectArtifacts) {
+    const file = path.join(staging.dir, name);
+    if (!fs.existsSync(file)) fs.writeFileSync(file, "{}");
+  }
+  const project = store.publishProject(staging.dir);
+  const server = createServer();
+  await new Promise(resolve => server.listen(0, host, resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = "http://" + host + ":" + server.address().port;
+  const token = (await (await fetch(base + "/")).text()).split('name="transcomparator-session-token" content="')[1].split('"')[0];
+  const first = { id: 1, targetKey: "cn", searchText: "译文。", replaceText: "新译文。" };
+  const other = { id: 2, targetKey: "tw", searchText: "譯文。", replaceText: "新譯文。" };
+  for (const entries of [[first, other], [{ ...first, targetKey: "" }]]) {
+    const response = await fetch(base + "/api/translation-export", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-TransComparator-Token": token },
+      body: JSON.stringify({ projectKey: project.id, rowsSignature: project.rowsSignature, entries, writebackBackup: true }) });
+    assert.equal((await response.json()).ok, false);
+    assert.equal(fs.readFileSync(source, "utf8"), "译文。");
+    assert.equal(fs.existsSync(source + ".bak"), false);
+  }
+});
+
+test("多目标落盘中断后按实际回执确认，成功文件与失败文件都能辨认", async (t) => {
+  const cn = path.join(dataDir, "done.txt");
+  const tw = path.join(dataDir, "failed.txt");
+  fs.writeFileSync(cn, "第一行。\n\n第二行。");
+  fs.writeFileSync(tw, "首行。\n\n末行。");
+  const selection = { comparisonMode: "trilingual", inputMode: "txt", labels: { jp: "A", cn: "B", tw: "C" },
+    files: { jp: path.join(dataDir, "jp.txt"), cn, tw } };
+  const staging = store.createProjectStaging(selection);
+  const project = { projectKey: staging.projectKey, rowsSignature: "two", notesStorage: { key: "translation-compare-notes-v7:two:two" } };
+  const rows = [
+    { index: 1, jp: "一", cn: "第一行。", tw: "首行。", signature: "sig-1" },
+    { index: 2, jp: "二", cn: "第二行。", tw: "末行。", signature: "sig-2" },
+  ];
+  const html = makeHtml(rows, selection, project);
+  fs.writeFileSync(path.join(staging.dir, "translation-compare.html"), html);
+  fs.writeFileSync(path.join(staging.dir, "translation-compare.json"), JSON.stringify({ project, rows }));
+  for (const name of store.projectArtifacts) {
+    const file = path.join(staging.dir, name);
+    if (!fs.existsSync(file)) fs.writeFileSync(file, "{}");
+  }
+  const published = store.publishProject(staging.dir);
+  const server = createServer();
+  await new Promise(resolve => server.listen(0, host, resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = "http://" + host + ":" + server.address().port;
+  store.updateProjectSelection(published.id, { writebackBackup: true });
+  const served = await (await fetch(base + published.outputUrl)).text();
+  assert.match(served, /id="projectWritebackBackup" content="true"/);
+  assert.equal(fs.readFileSync(store.resolveProjectArtifact(published.id, "translation-compare.html"), "utf8"), html);
+  const token = served.split('name="transcomparator-session-token" content="')[1].split('"')[0];
+  const writeFile = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", (file, ...args) => {
+    if (String(file).startsWith(tw + ".")) throw new Error("模拟写入中断");
+    return writeFile(file, ...args);
+  });
+  let response;
+  const ui = createClientFixture(html, undefined, { apiResponses: {
+    "/api/translation-export": async request => {
+      const res = await fetch(base + "/api/translation-export", { method: "POST", body: request.body,
+        headers: { "Content-Type": "application/json", "X-TransComparator-Token": token } });
+      response = await res.json();
+      return response;
+    },
+  } });
+  ui.run('notes["1"] = { revisionText: "已完成。", revisionTarget: "cn" }; notes["2"] = { revisionText: "未完成。", revisionTarget: "tw" };');
+  await ui.element("exportNotes").dispatch("click");
+  assert.deepEqual(response.targetResults.map(item => item.writtenIds), [["1"], []]);
+  assert.equal(fs.readFileSync(cn, "utf8"), "已完成。\n\n第二行。");
+  assert.equal(fs.readFileSync(tw, "utf8"), "首行。\n\n末行。");
+  assert.equal(store.readProjectSelection(published.id).writebackBackup, true, "旧页面的本次备份参数不得覆盖已保存偏好");
+  assert.equal(ui.run('notes["1"].manualDone'), true);
+  assert.equal(ui.run('Boolean(notes["2"].manualDone)'), false);
+  assert.match(toastMessages(ui).at(-1), /failed\.txt.*模拟写入中断.*done\.txt/);
+});
 
 test("翻译写回拒绝缺少身份、跨项目和过期内容，允许布局更新后的同内容页面", async () => {
   const a = publish("a");

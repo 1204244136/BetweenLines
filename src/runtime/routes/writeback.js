@@ -1,6 +1,6 @@
 const { sendJson, sendError, readJson } = require("../http-json");
 const { getActiveProject, readProjectSelection } = require("../../storage/project-store");
-const { applySpeakerAnnotations, applyTextReplacements } = require("../../ingest/writeback");
+const { applySpeakerAnnotations, applyTextReplacementBatch } = require("../../ingest/writeback");
 // 写回的行序清单（第 i 行对应下标 i-1）只做形状校验：它是定位线索而不是可信输入，
 // 对不上就按 missed/ambiguous 上报，不参与任何文本决策。
 function sanitizeRowTexts(value) {
@@ -26,35 +26,37 @@ function createWritebackRoutes({ speaker, importedInputsDir }) {
       // 确认框锁定的是本次写入的备份选项。保存长期偏好由项目设置接口负责。
       // 按写回目标列（targetKey）分组：cn 写回主文本，tw 写回参考文本，互不混写。
       const groups = new Map();
-      // 行序清单按同一列分组，用于「未改动的行也按行序占住锚点」，见 applyTextReplacements。
+      // 行序清单按同一列分组，未改动的行也要按行序占住锚点。
       const rowTextsByKey = payload.rowTexts && typeof payload.rowTexts === "object" ? payload.rowTexts : {};
       for (const entry of (Array.isArray(payload.entries) ? payload.entries : [])) {
         const searchText = String(entry?.searchText || "");
         const replaceText = String(entry?.replaceText || "");
         if (!searchText || !replaceText || searchText === replaceText) continue;
-        const key = entry?.targetKey === "tw" ? "tw" : "cn";
+        const key = entry?.targetKey || (project.comparisonMode === "bilingual" ? "cn" : "");
+        if (key !== "cn" && key !== "tw") throw new Error("无法确定修改目标，请先在工作台选择目标列。");
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push({ id: entry?.id, searchText, replaceText });
       }
       if (!groups.size) throw new Error("没有可写回的修改结果。");
-      let updated = 0;
-      const missed = [];
-      const ambiguous = [];
-      const targets = [];
-      for (const [key, entries] of groups) {
+      const batch = Array.from(groups, ([key, entries]) => {
         const target = selection.files[key];
         if (!target) throw new Error(`没有已选择的${key === "tw" ? "参考文本" : "主文本"}文件，无法写回。`);
-        const result = await applyTextReplacements(target, entries, {
-          rowTexts: sanitizeRowTexts(rowTextsByKey[key]),
-          backup: shouldBackup,
-        });
-        updated += result.updated;
-        missed.push(...result.missed);
-        ambiguous.push(...(result.ambiguous || []));
-        targets.push(target);
-      }
+        return { key, target, entries, rowTexts: sanitizeRowTexts(rowTextsByKey[key]) };
+      });
+      const results = await applyTextReplacementBatch(batch, { backup: shouldBackup });
+      const targetResults = results.map(({ updated, writtenIds, error, partial }, index) => ({
+        key: batch[index].key, target: batch[index].target, updated, writtenIds,
+        error: partial ? "部分段落已保存，请核对原文件。" + error : error || "",
+      }));
+      const updated = results.reduce((total, result) => total + result.updated, 0);
+      const missed = results.flatMap(result => result.missed);
+      const ambiguous = results.flatMap(result => result.ambiguous);
+      const targets = targetResults.filter(item => item.updated).map(item => item.target);
       const importedCopy = targets.some((target) => target.startsWith(importedInputsDir));
-      sendJson(res, 200, { ok: true, target: targets[0] || "", targets, updated, missed, ambiguous, importedCopy, backup: shouldBackup });
+      const failed = targetResults.find(item => item.error);
+      const ok = !failed || updated > 0;
+      sendJson(res, ok ? 200 : 500, { ok, target: targets[0] || "", targets, targetResults, updated, missed,
+        ambiguous, importedCopy, backup: shouldBackup, ...(!ok ? { error: failed.error } : {}) });
       return true;
     }
     if (req.method === "POST" && pathname === "/api/speaker-export") {

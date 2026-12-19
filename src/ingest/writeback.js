@@ -2,7 +2,7 @@ const fs = require("fs");
 const crypto = require("crypto");
 const path = require("path");
 const JSZip = require("jszip");
-const { XMLParser } = require("fast-xml-parser");
+const { XMLParser, XMLValidator } = require("fast-xml-parser");
 const { directoryEntries, isEpubDirectory } = require("./epub-container");
 const { asArray } = require("../core/text-helpers");
 const { writeFileAtomic } = require("../core/atomic-fs");
@@ -91,14 +91,18 @@ const INVISIBLE_WHITESPACE_PATTERN = /[\s\u200b]+/g;
 const LEADING_ZERO_WIDTH_PATTERN = /^[\u200b]+/;
 const TRAILING_ZERO_WIDTH_PATTERN = /[\u200b]+$/;
 
-// 块级匹配用的“可比文本”：去注释、剥离 ruby 注音（rt 不属于正文文本流）、去标签、解码实体、去所有空白与零宽空格。
-function comparableText(value) {
+// 还原正文文本流，保留片段定位所需的空白。块级比对再按提取口径忽略空白。
+function visibleText(value) {
   return decodeXmlEntities(
     String(value || "")
       .replace(/<!--[\s\S]*?-->/g, "")
       .replace(/<ruby\b[^>]*>([\s\S]*?)<\/ruby>/gi, (match, inner) => inner.replace(/<rt\b[^>]*>[\s\S]*?<\/rt>/gi, ""))
       .replace(/<[^<>]*>/g, ""),
-  ).replace(INVISIBLE_WHITESPACE_PATTERN, "");
+  );
+}
+
+function comparableText(value) {
+  return visibleText(value).replace(INVISIBLE_WHITESPACE_PATTERN, "");
 }
 
 function escapeXmlText(value) {
@@ -120,6 +124,69 @@ function encodeRevisionForXml(text) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/\u0002(\d+)\u0003/g, (_, index) => tokens[Number(index)]);
+}
+
+// 带显式标签的改案沿用原文件的属性；纯文本改案只搬回可唯一对应、顺序未变的完整内联片段。
+function preserveInlineMarkup(original, revision) {
+  const valid = value => XMLValidator.validate(`<p>${value}</p>`) === true;
+  if (revision.includes("<") && !valid(revision)) return null;
+  const prefix = original.match(/^(?:[\s\u200b]*<!--[\s\S]*?-->)+/)?.[0] || "";
+  const source = original.slice(prefix.length);
+  if (!source.includes("<")) return prefix + revision;
+  if (!valid(source)) return null;
+  const tag = /<!--[\s\S]*?-->|<(?:[^<>"']|"[^"]*"|'[^']*')+>/g;
+  const nameOf = token => token.match(/^<\/?([\w:-]+)/)?.[1].toLowerCase().replace(/^strong$/, "b");
+  const newTags = [...revision.matchAll(tag)];
+  const exposed = new Set(newTags.map(token => nameOf(token[0])));
+  const oldTags = [...source.matchAll(tag)].filter(token => exposed.has(nameOf(token[0])));
+  if (oldTags.length !== newTags.length) return null;
+
+  // 提取端把 strong 显示为 b，省略 em、span 等。用显式标签分隔文本，
+  // 隐藏片段只在同一段间隙内复位，避免跨过注音或脚注移动样式。
+  let oldStart = 0;
+  let newStart = 0;
+  let result = prefix;
+  for (let index = 0; index <= oldTags.length; index += 1) {
+    const oldTag = oldTags[index];
+    const newTag = newTags[index];
+    const gap = source.slice(oldStart, oldTag?.index);
+    const edited = revision.slice(newStart, newTag?.index);
+    if (gap.includes("<") && !valid(gap)) return null;
+    const restored = gap.includes("<") ? preserveHiddenFragments(gap, edited, tag) : edited;
+    if (restored === null) return null;
+    result += restored;
+    if (!oldTag) break;
+    const originalToken = oldTag[0];
+    const normalized = "<" + (originalToken.startsWith("</") ? "/" : "") + nameOf(originalToken) + ">";
+    if (newTag[0] !== originalToken && newTag[0].toLowerCase() !== normalized) return null;
+    result += originalToken;
+    oldStart = oldTag.index + originalToken.length;
+    newStart = newTag.index + newTag[0].length;
+  }
+  return result;
+}
+
+function preserveHiddenFragments(source, revision, tag) {
+  const fragmentText = value => visibleText(value.replace(/<br\b[^>]*\/>/gi, "\n"));
+  const before = fragmentText(source);
+  const after = decodeXmlEntities(revision);
+  let depth = 0;
+  let start = 0;
+  let cursor = 0;
+  let result = "";
+  for (const token of source.matchAll(tag)) {
+    if (!depth) start = token.index;
+    if (token[0].startsWith("</")) depth -= 1;
+    else if (!token[0].startsWith("<!--") && !token[0].endsWith("/>")) depth += 1;
+    if (depth) continue;
+    const fragment = source.slice(start, token.index + token[0].length);
+    const text = fragmentText(fragment);
+    const at = after.indexOf(text);
+    if (!text || at < cursor || at !== after.lastIndexOf(text) || before.indexOf(text) !== before.lastIndexOf(text)) return null;
+    result += escapeXmlText(after.slice(cursor, at)) + fragment;
+    cursor = at + text.length;
+  }
+  return depth === 0 ? result + escapeXmlText(after.slice(cursor)) : null;
 }
 
 function splitParts(text) {
@@ -439,8 +506,9 @@ function createPlacementState(documents) {
       if (!located.hit?.block) return located;
       const block = located.hit.block;
       const html = this.documents[block.docIndex].html;
-      // 已有说话人注释的块视为已写回，跳过且不计入更新（仍推进锚点）。
-      const skipped = html.slice(block.openEnd, block.openEnd + 12).startsWith("<!--Speaker:");
+      const existing = [...html.slice(block.openEnd, block.innerEnd).matchAll(/<!--Speaker:([\s\S]*?)-->/g)];
+      const different = existing.find(match => match[1].trim() !== speaker);
+      const skipped = existing.length > 0;
       return {
         hit: {
           docIndex: block.docIndex,
@@ -449,6 +517,7 @@ function createPlacementState(documents) {
           replacement: skipped ? "" : `<!--Speaker:${speaker}-->`,
           block,
           skipped,
+          conflict: different ? `原文件已有说话人「${different[1].trim()}」，与本次「${speaker}」不同，未覆盖。` : "",
         },
         ambiguous: false,
       };
@@ -522,12 +591,33 @@ function buildRowBounds(rowTexts, state, blockIndex) {
     }
     if (anchors.has(index)) next = anchors.get(index);
   }
+  // 同一对可靠锚点之间，旧快照中的重复段落都需要独立落点。单行已写回后，
+  // 仅剩的同文块看似唯一，实际无法证明它属于哪一行。
+  const rowsByText = new Map();
+  for (let index = 0; index <= parts.length; index += 1) {
+    if (index === parts.length || anchors.has(index)) {
+      for (const [text, indexes] of rowsByText) {
+        if (indexes.length < 2) continue;
+        const { minBlock, maxBlock } = bounds[indexes[0]];
+        const blocks = blockIndex.get(text) || [];
+        const count = lowerBound(blocks, maxBlock + 1) - lowerBound(blocks, minBlock);
+        if (count && (count < indexes.length || (Number.isFinite(maxBlock) && count > indexes.length))) {
+          for (const row of indexes) bounds[row].uncertain = text;
+        }
+      }
+      rowsByText.clear();
+      continue;
+    }
+    for (const text of parts[index]) {
+      if (!text) continue;
+      if (!rowsByText.has(text)) rowsByText.set(text, []);
+      rowsByText.get(text).push(index);
+    }
+  }
   return bounds;
 }
 
-function firstBlockAtOrAfter(index, text, lastBlock) {
-  const blocks = index.get(text);
-  if (!blocks || !blocks.length) return null;
+function lowerBound(blocks, lastBlock) {
   let low = 0;
   let high = blocks.length;
   while (low < high) {
@@ -535,7 +625,12 @@ function firstBlockAtOrAfter(index, text, lastBlock) {
     if (blocks[middle] < lastBlock) low = middle + 1;
     else high = middle;
   }
-  return low < blocks.length ? blocks[low] : null;
+  return low;
+}
+
+function firstBlockAtOrAfter(index, text, lastBlock) {
+  const blocks = index.get(text);
+  return blocks?.[lowerBound(blocks, lastBlock)] ?? null;
 }
 
 // 未改动的行（seekRow）不能越过紧随其后的写回条目的可用锚点。
@@ -589,8 +684,15 @@ function placeEntry(state, entry, options = {}) {
   for (const instruction of instructions) {
     const located = state.place(instruction.search, options);
     if (located.hit) {
+      const { docIndex, start, end, block } = located.hit;
+      const replacement = textDocument ? instruction.replacement
+        : preserveInlineMarkup(state.documents[docIndex].html.slice(start, end), instruction.replacement);
+      if (replacement === null) {
+        conflict = { reason: `无法安全保留内联标记或改案标签不配对：${previewText(instruction.search)}`, clusterEnd: block.index };
+        break;
+      }
       state.commit(located.hit);
-      placements.push({ ...located.hit, replacement: instruction.replacement });
+      placements.push({ ...located.hit, replacement });
       continue;
     }
     if (located.ambiguous) conflict = { search: instruction.search, candidates: located.candidates || [], clusterEnd: located.clusterEnd };
@@ -672,6 +774,7 @@ function planPlacements(documents, entries, options, strategy) {
   const rowTexts = Array.isArray(options.rowTexts) ? options.rowTexts : [];
   const placements = [];
   const touched = new Set();
+  const plannedRows = [];
   const missed = [];
   const ambiguous = [];
   const unresolved = new Map();
@@ -682,7 +785,6 @@ function planPlacements(documents, entries, options, strategy) {
   const byRow = new Map();
   const loose = [];
   const futureAnchors = [];
-  let updated = 0;
   let skipped = 0;
 
   for (const entry of entries) {
@@ -730,8 +832,8 @@ function planPlacements(documents, entries, options, strategy) {
       return;
     }
     placements.push(...outcome.placements);
+    plannedRows.push({ entry, documents: new Set(outcome.placements.map(placement => placement.docIndex)) });
     for (const placement of outcome.placements) touched.add(placement.docIndex);
-    updated += 1;
   };
 
   const maxRow = byRow.size ? Math.max(...byRow.keys()) : 0;
@@ -742,6 +844,11 @@ function planPlacements(documents, entries, options, strategy) {
     const duplicateRunLength = runTails[row - 1] || 1;
     const locateOptions = { ...bounds, maxBlock, duplicateRunLength };
     const entry = byRow.get(row);
+    if (bounds.uncertain) {
+      if (entry) ambiguous.push(strategy.report(entry, `快照中有多处同样的段落，与原文件中的段数不符，无法确定位置：${previewText(bounds.uncertain)}`));
+      noteUnresolved(unresolved, splitParts(rowTexts[row - 1]), state.comparableText, bounds.maxBlock);
+      continue;
+    }
     if (!entry) {
       seekRow(state, rowTexts[row - 1], unresolved, locateOptions);
       continue;
@@ -769,7 +876,7 @@ function planPlacements(documents, entries, options, strategy) {
     list.sort((a, b) => b.start - a.start);
     planned.push({ docIndex, list });
   }
-  return { planned, touched, updated, skipped, missed, ambiguous };
+  return { planned, plannedRows, touched, skipped, missed, ambiguous };
 }
 
 function planReplacements(documents, entries, options = {}) {
@@ -785,7 +892,7 @@ function planReplacements(documents, entries, options = {}) {
     commit: (state, entry, commitOptions) => {
       const outcome = placeEntry(state, entry, commitOptions);
       if (outcome.conflict) {
-        outcome.conflict.reason = `原文件中有多处同样的段落，无法确定该改哪一处：${previewText(outcome.conflict.search)}`;
+        outcome.conflict.reason ||= `原文件中有多处同样的段落，无法确定该改哪一处：${previewText(outcome.conflict.search)}`;
       } else if (outcome.failed) {
         outcome.failed.reason = `未能在原文件中定位段落：${previewText(outcome.failed.search)}`;
       }
@@ -822,6 +929,9 @@ function planSpeakerAnnotations(documents, entries, options = {}) {
           : { failed: { reason: `未能在原文件中定位发话段落：${preview}` }, placements: [] };
       }
       state.commit(placement);
+      if (placement.conflict) {
+        return { conflict: { reason: placement.conflict, clusterEnd: placement.block.index }, placements: [] };
+      }
       if (placement.skipped) return { skipped: true, placements: [] };
       return { placements: [placement] };
     },
@@ -870,42 +980,102 @@ function backupWritebackFile(file) {
   }
 }
 
-async function saveWritebackDocuments(target, kind, documents, zip, touched, options = {}) {
-  const shouldBackup = Boolean(options.backup);
+async function prepareDocumentWrites(target, kind, documents, zip, plan) {
+  if (!plan.planned.length) return [];
+  applyPlacements(plan.planned, documents);
   if (kind === TARGET_TEXT || kind === TARGET_HTML || kind === TARGET_EPUB_DIRECTORY) {
-    const writes = [...touched].map(index => ({
+    return [...plan.touched].map(index => ({
       file: kind === TARGET_EPUB_DIRECTORY ? path.join(target, documents[index].key) : documents[index].key,
       content: documents[index].html,
+      documents: [index],
     }));
-    // 多文档写回先完成全部备份；任一备份失败都不开始改动正文。
-    if (shouldBackup) {
-      for (const { file } of writes) backupWritebackFile(file);
-    }
-    for (const { file, content } of writes) atomicWrite(file, content);
-    return;
   }
-  for (const index of touched) zip.file(documents[index].key, documents[index].html);
-  const buffer = await repackEpubZip(zip);
-  if (shouldBackup) {
-    backupWritebackFile(target);
-  }
-  atomicWrite(target, buffer);
+  for (const index of plan.touched) zip.file(documents[index].key, documents[index].html);
+  return [{ file: target, content: await repackEpubZip(zip), documents: plan.touched }];
 }
 
-// 同一服务进程内，按真实路径串行化整个读改写事务；失败不阻塞后续请求。
 const writebackQueues = new Map();
-async function withWritebackLock(target, operation) {
-  const resolved = fs.realpathSync(target);
-  const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  const previous = writebackQueues.get(key) || Promise.resolve();
-  const current = previous.then(() => operation(resolved));
+function writebackKey(resolved) {
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+// 一次登记整批目标的队尾，等待所有前序任务后再读文件，避免逆序批次互相持锁等待。
+async function withWritebackLocks(targets, operation) {
+  const resolved = targets.map(target => fs.realpathSync(target));
+  const keys = resolved.map(writebackKey).sort();
+  if (new Set(keys).size !== keys.length) throw new Error("不同列的写回目标路径相同，已取消本次写入。");
+  const current = Promise.all(keys.map(key => writebackQueues.get(key))).then(() => operation(resolved));
   const settled = current.then(() => {}, () => {});
-  writebackQueues.set(key, settled);
+  for (const key of keys) writebackQueues.set(key, settled);
   try {
     return await current;
   } finally {
-    if (writebackQueues.get(key) === settled) writebackQueues.delete(key);
+    for (const key of keys) {
+      if (writebackQueues.get(key) === settled) writebackQueues.delete(key);
+    }
   }
+}
+
+function commitDocumentWrites(prepared, options) {
+  const files = new Set();
+  for (const { writes } of prepared) {
+    for (const { file } of writes) {
+      const key = writebackKey(fs.realpathSync(file));
+      if (files.has(key)) throw new Error("不同写回目标包含相同的正文文件，已取消本次写入。");
+      files.add(key);
+    }
+  }
+  if (options.backup) {
+    for (const { writes } of prepared) {
+      for (const { file } of writes) backupWritebackFile(file);
+    }
+  }
+  let stopped = false;
+  return prepared.map(({ plan, writes }) => {
+    const result = { updated: 0, missed: plan.missed, ambiguous: plan.ambiguous, writtenIds: [] };
+    const saved = new Set();
+    try {
+      if (stopped) throw new Error("上一目标写入失败，本目标未写入。");
+      for (const write of writes) {
+        atomicWrite(write.file, write.content);
+        for (const index of write.documents) saved.add(index);
+      }
+    } catch (error) {
+      stopped = true;
+      result.error = error.message || String(error);
+    }
+    // 解压 EPUB 的一行可能跨多个文件，仅全部落盘的行可以确认。
+    for (const { entry, documents } of plan.plannedRows) {
+      if ([...documents].every(index => saved.has(index))) {
+        result.updated += 1;
+        result.writtenIds.push(entry.id ?? entry.index ?? null);
+      } else {
+        const partial = [...documents].some(index => saved.has(index));
+        if (partial) result.partial = true;
+        result.missed.push({
+          index: entry.id ?? entry.index ?? null,
+          searchText: previewText(entry.searchText),
+          reason: (partial ? "该行仅部分段落已保存，请核对原文件。" : "") + result.error,
+        });
+      }
+    }
+    return result;
+  });
+}
+
+async function applyTextReplacementBatch(groups, options = {}) {
+  return withWritebackLocks(groups.map(group => group.target), async (targets) => {
+    const prepared = [];
+    for (const [index, target] of targets.entries()) {
+      const described = describeWritebackTarget(target);
+      if (!described.ok) throw new Error(described.message);
+      const { documents, zip } = await loadWritebackDocuments(target, described.kind);
+      const plan = planReplacements(documents, groups[index].entries, { rowTexts: groups[index].rowTexts });
+      const writes = await prepareDocumentWrites(target, described.kind, documents, zip, plan);
+      prepared.push({ plan, writes });
+    }
+    return commitDocumentWrites(prepared, options);
+  });
 }
 
 // 把一组 { searchText, replaceText } 写回目标（TXT / XHTML / EPUB 文件 / 解压 EPUB 目录）。
@@ -914,23 +1084,15 @@ async function withWritebackLock(target, operation) {
 // `options.rowTexts`（可选）是目标列**按行序**排列的整卷行文本（第 i 行对应下标 i-1）：
 // 未改动的行也按序占锚点，重复段落才能各归其位，详见 planReplacements。
 async function applyTextReplacements(target, entries, options = {}) {
-  return withWritebackLock(target, async (target) => {
-    const described = describeWritebackTarget(target);
-    if (!described.ok) throw new Error(described.message);
-    const { documents, zip } = await loadWritebackDocuments(target, described.kind);
-    const plan = planReplacements(documents, entries, options);
-    if (plan.planned.length) {
-      applyPlacements(plan.planned, documents);
-      await saveWritebackDocuments(target, described.kind, documents, zip, plan.touched, options);
-    }
-    return { updated: plan.updated, missed: plan.missed, ambiguous: plan.ambiguous };
-  });
+  const [{ writtenIds, ...result }] = await applyTextReplacementBatch([{ target, entries, rowTexts: options.rowTexts }], options);
+  if (result.error) throw new Error(result.error);
+  return result;
 }
 
 // 把说话人标记 <!--Speaker:xxx--> 注入包含发话文本的块级元素。
 // `options.rowTexts` 与文本写回同义：那一路是发话所在列的整卷行文本。
 async function applySpeakerAnnotations(target, entries, options = {}) {
-  return withWritebackLock(target, async (target) => {
+  return withWritebackLocks([target], async ([target]) => {
     const described = describeWritebackTarget(target);
     if (!described.ok) throw new Error(described.message);
     if (described.kind === TARGET_TEXT) {
@@ -938,16 +1100,16 @@ async function applySpeakerAnnotations(target, entries, options = {}) {
     }
     const { documents, zip } = await loadWritebackDocuments(target, described.kind);
     const plan = planSpeakerAnnotations(documents, entries, options);
-    if (plan.planned.length) {
-      applyPlacements(plan.planned, documents);
-      await saveWritebackDocuments(target, described.kind, documents, zip, plan.touched, options);
-    }
-    return { updated: plan.updated, skipped: plan.skipped, missed: plan.missed, ambiguous: plan.ambiguous };
+    const writes = await prepareDocumentWrites(target, described.kind, documents, zip, plan);
+    const [{ writtenIds, ...result }] = commitDocumentWrites([{ plan, writes }], options);
+    if (result.error) throw new Error(result.error);
+    return { ...result, skipped: plan.skipped };
   });
 }
 
 module.exports = {
   applySpeakerAnnotations,
+  applyTextReplacementBatch,
   applyTextReplacements,
   describeWritebackTarget,
   encodeRevisionForXml,

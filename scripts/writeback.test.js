@@ -3,7 +3,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { applyTextReplacements, applySpeakerAnnotations, describeWritebackTarget } = require("../src/ingest/writeback");
+const { epubHtmlToText } = require("../src/ingest/epub-utils");
+const { applyTextReplacementBatch, applyTextReplacements, applySpeakerAnnotations, describeWritebackTarget } = require("../src/ingest/writeback");
 
 // 最小解压 EPUB 夹具：正文放在两个文档里，写回必须按「行序 = 文档序 = 段落序」定位。
 function epubFixture({ first = [], second = [], extra = {} } = {}) {
@@ -290,6 +291,33 @@ test("写回：连续多段同文本与连续多行同文本一一对应时按�
   assert.deepEqual(paragraphsOf(dir, "a.xhtml"), ["开场。", "也是。", "第三处改。", "也是。", "收场。"]);
 });
 
+test("写回：单行后再批量提交不能将同一改案写入剩余同文行", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "writeback-repeat-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const rowTexts = ["开场。", "「……」", "「……」", "收场。"];
+  const entry = { id: "2", searchText: "「……」", replaceText: "「第二行。」" };
+  for (const ext of ["txt", "html"]) {
+    const file = path.join(dir, "book." + ext);
+    const render = parts => ext === "txt" ? parts.join("\n\n") : parts.map(text => `<p>${text}</p>`).join("");
+    fs.writeFileSync(file, render(rowTexts));
+    assert.equal((await applyTextReplacements(file, [entry], { rowTexts })).updated, 1);
+    const retry = await applyTextReplacements(file, [entry,
+      { id: 4, searchText: "收场。", replaceText: "结束。" }], { rowTexts });
+    assert.equal(retry.updated, 1);
+    assert.deepEqual(retry.ambiguous.map(item => item.index), ["2"]);
+    assert.equal(fs.readFileSync(file, "utf8"), render(["开场。", "「第二行。」", "「……」", "结束。"]));
+  }
+});
+
+test("写回：没有可靠中间锚点时，同文段缺失不能挪用后一个候选", async (t) => {
+  const dir = epubFixture({ first: ["开场。", "已改。", "旁白已改。", "同文。", "收场。"] });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const result = await applyTextReplacements(dir, [{ id: 2, searchText: "同文。", replaceText: "错误。" }],
+    { rowTexts: ["开场。", "同文。", "旁白。", "同文。", "收场。"] });
+  assert.equal(result.updated, 0);
+  assert.deepEqual(result.ambiguous.map(item => item.index), [2]);
+});
+
 test("写回：行数与连续同文本块数对不上时仍报歧义", async () => {
   // 源文件里连续三段「也是。」，页面只有连续两行：数量对不上，落位无从确定，必须继续拒写。
   const dir = epubFixture({
@@ -374,6 +402,81 @@ test("写回：含内联标记的段落整段替换并保留标记", async () =>
   assert.deepEqual(paragraphsOf(dir, "a.xhtml"), ['带<ruby>注音<rt>读音</rt></ruby>的段落改后。', "普通段落。"]);
 });
 
+test("写回：未展示的注释、注音、着重和脚注链接保留原始结构与属性", async (t) => {
+  const ruby = '<ruby class="name">字<rt>じ</rt></ruby>';
+  const note = '<a epub:type="noteref" href="#n1"><sup>①</sup></a>';
+  const dir = epubFixture({ first: [
+    "<!--Speaker:甲-->「你好。」", ruby + "和<em>词</em>" + note + "都在。", ruby + "尾声。",
+  ] });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const result = await applyTextReplacements(dir, [
+    { id: 1, searchText: "「你好。」", replaceText: "「再见。」" },
+    { id: 2, searchText: "字和词①都在。", replaceText: "字和词①都在这里。" },
+    { id: 3, searchText: "<ruby>字<rt>じ</rt></ruby>尾声。", replaceText: "<ruby>字<rt>新</rt></ruby>终章。" },
+  ]);
+  assert.equal(result.updated, 3);
+  assert.deepEqual(paragraphsOf(dir, "a.xhtml"), [
+    "<!--Speaker:甲-->「再见。」", ruby + "和<em>词</em>" + note + "都在这里。", ruby.replace("じ", "新") + "终章。",
+  ]);
+});
+
+test("写回：按实际提取结果写回混合内联标签，原有强调、链接、换行和属性保持不变", async (t) => {
+  const first = [
+    '<strong class="heavy">强调</strong>和尾声。',
+    '<ruby class="name">甲<rt>こう</rt></ruby>和<em>乙</em>尾声。',
+    '<span class="kai">丙</span>和<a epub:type="noteref" href="#note"><sup>①</sup></a>尾声。',
+    '丁<br class="break"/>戊尾声。',
+    '<b id="b1">己<em>庚</em></b>辛尾声。',
+    '<!--Speaker:甲--><em>壬</em>和<strong class="heavy">癸</strong>尾声。',
+  ];
+  const dir = epubFixture({ first });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const rowTexts = first.map(text => epubHtmlToText(`<p>${text}</p>`).trim());
+  assert.equal(rowTexts[0], "<b>强调</b>和尾声。");
+  const entries = rowTexts.map((searchText, index) => ({
+    id: index + 1, searchText, replaceText: searchText.replace("尾声", "终章"),
+  }));
+  const result = await applyTextReplacements(dir, entries, { rowTexts });
+  assert.equal(result.updated, entries.length, JSON.stringify(result.ambiguous));
+  assert.deepEqual(paragraphsOf(dir, "a.xhtml"), first.map(text => text.replace("尾声", "终章")));
+});
+
+test("写回：混合改案不能搬动隐藏片段、猜测重复内容或覆盖链接属性", async (t) => {
+  const first = [
+    '<em>甲</em>和<strong>乙</strong>。',
+    '<b>丙</b>后面有<em>丁</em>。',
+    '<a epub:type="noteref" href="#n"><sup>①</sup></a>戊。',
+    '己<br/>庚。',
+    '可安全修改。',
+  ];
+  const dir = epubFixture({ first });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const rowTexts = first.map(text => epubHtmlToText(`<p>${text}</p>`).trim());
+  const replacements = ['<b>乙</b>和甲。', '<b>丙</b>后面有丁和丁。', rowTexts[2].replace("#n", "#other"), "己庚。", "已改。"];
+  const result = await applyTextReplacements(dir, rowTexts.map((searchText, index) => ({
+    id: index + 1, searchText, replaceText: replacements[index],
+  })), { rowTexts });
+  assert.equal(result.updated, 1);
+  assert.deepEqual(result.ambiguous.map(item => item.index), [1, 2, 3, 4]);
+  assert.deepEqual(paragraphsOf(dir, "a.xhtml"), [...first.slice(0, -1), "已改。"]);
+});
+
+test("写回：无法唯一保留内联结构和标签不配对时整行拒写，后续行仍可保存", async (t) => {
+  const first = ["第一段。", "<ruby>字<rt>じ</rt></ruby>尾声。", "正常。", "<em>词</em>条。", "末段。"];
+  const dir = epubFixture({ first });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const result = await applyTextReplacements(dir, [
+    { id: 1, searchText: "第一段。\n\n字尾声。", replaceText: "第一段改。\n\n人尾声。" },
+    { id: 2, searchText: "正常。", replaceText: "<b>不配对。" },
+    { id: 3, searchText: "词条。", replaceText: "词和词条。" },
+    { id: 4, searchText: "末段。", replaceText: "末段改。" },
+  ]);
+  assert.equal(result.updated, 1);
+  assert.deepEqual(result.ambiguous.map(item => item.index), [1, 2, 3]);
+  assert.match(result.ambiguous[0].reason, /内联/);
+  assert.deepEqual(paragraphsOf(dir, "a.xhtml"), [...first.slice(0, -1), "末段改。"]);
+});
+
 test("写回：多段合并行按空行逐段写回", async () => {
   const dir = epubFixture({
     first: ["第一段。", "第二段。", "第三段。"],
@@ -451,6 +554,23 @@ test("说话人写回：已标注的段落只计 skipped，重复标注不重复
   assert.equal(again.updated, 0);
   assert.equal(again.skipped, 1);
   assert.equal((bodyOf(dir, "a.xhtml").match(/<!--Speaker:甲-->/g) || []).length, 1);
+});
+
+test("说话人写回：异名标记冲突，同名幂等，批量只写入未标注行", async (t) => {
+  const first = ["<!--Speaker:甲-->「甲。」", " <!--Speaker:乙-->「乙。」", "「丙。」"];
+  const dir = epubFixture({ first });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const rows = [{ index: 1, text: "「甲。」", speaker: "乙" },
+    { index: 2, text: "「乙。」", speaker: "乙" }, { index: 3, text: "「丙。」", speaker: "丙" }];
+  const single = await applySpeakerAnnotations(dir, [rows[0]]);
+  assert.equal(single.updated, 0);
+  assert.equal(single.skipped, 0);
+  assert.match(single.ambiguous[0].reason, /说话人.*甲.*乙/);
+  const result = await applySpeakerAnnotations(dir, rows);
+  assert.equal(result.updated, 1);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(result.ambiguous.map(item => item.index), [1]);
+  assert.deepEqual(paragraphsOf(dir, "a.xhtml"), [...first.slice(0, 2), "<!--Speaker:丙-->「丙。」"]);
 });
 
 test("写回目标识别：解压 EPUB 目录之外的目录被拒绝", () => {
@@ -637,6 +757,85 @@ test("写回默认关闭备份，开启 backup 选项时保留每次原始字节
       assert.deepEqual(fs.readFileSync(path.join(dir, backups.find(name => name !== "sample." + ext + ".bak"))), intermediate);
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+function textBatchFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "writeback-batch-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return ["甲。", "乙。", "丙。"].map((text, index) => {
+    const target = path.join(dir, `input${index}.txt`);
+    fs.writeFileSync(target, text);
+    return { target, entries: [{ id: index + 1, searchText: text, replaceText: "改" + text }] };
+  });
+}
+
+test("跨列写回：格式、压缩包、路径冲突和备份错误在任何正文写入前报告", async (t) => {
+  const [first, second] = textBatchFixture(t);
+  for (const ext of [".md", ".epub"]) {
+    const target = second.target + ext;
+    fs.writeFileSync(target, "不是压缩包。");
+    await assert.rejects(applyTextReplacementBatch([first, { ...second, target }], { backup: true }));
+    assert.equal(fs.readFileSync(first.target, "utf8"), "甲。");
+    assert.equal(fs.existsSync(first.target + ".bak"), false);
+  }
+  await assert.rejects(applyTextReplacementBatch([first, { ...second, target: first.target }]), /相同|重复/);
+  const copyFile = fs.copyFileSync;
+  const mock = t.mock.method(fs, "copyFileSync", (source, ...args) => {
+    if (source === second.target) throw new Error("第二列备份失败");
+    return copyFile(source, ...args);
+  });
+  await assert.rejects(applyTextReplacementBatch([first, second], { backup: true }), /第二列备份失败/);
+  mock.mock.restore();
+  assert.equal(fs.readFileSync(first.target, "utf8"), "甲。");
+  assert.equal(fs.readFileSync(second.target, "utf8"), "乙。");
+});
+
+test("跨列写回：已落盘、失败和未处理各组按请求顺序回执", async (t) => {
+  const groups = textBatchFixture(t);
+  const writeFile = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", (dest, ...args) => {
+    if (dest.startsWith(groups[1].target + ".")) throw new Error("第二列无法写入");
+    return writeFile(dest, ...args);
+  });
+  const results = await applyTextReplacementBatch(groups, { backup: true });
+  assert.deepEqual(results.map(result => result.updated), [1, 0, 0]);
+  assert.deepEqual(results.map(result => result.missed.map(item => item.index)), [[], [2], [3]]);
+  assert.match(results[1].error, /第二列无法写入/);
+  assert.ok(results[2].error);
+  assert.deepEqual(groups.map(group => fs.readFileSync(group.target, "utf8")), ["改甲。", "乙。", "丙。"]);
+  assert.deepEqual(groups.map(group => fs.readFileSync(group.target + ".bak", "utf8")), ["甲。", "乙。", "丙。"]);
+});
+
+test("跨列写回：解压 EPUB 只确认完整保存的行，保留原有定位失败记录", async (t) => {
+  const target = epubFixture({ first: ["一。", "二。"], second: ["三。", "四。"] });
+  t.after(() => fs.rmSync(target, { recursive: true, force: true }));
+  const writeFile = fs.writeFileSync;
+  t.mock.method(fs, "writeFileSync", (dest, ...args) => {
+    if (path.basename(dest).startsWith("b.xhtml.")) throw new Error("第二章失败");
+    return writeFile(dest, ...args);
+  });
+  const [result] = await applyTextReplacementBatch([{ target, entries: [
+    { id: 1, searchText: "一。", replaceText: "壹。" },
+    { id: 2, searchText: "二。\n\n三。", replaceText: "贰。\n\n叁。" },
+    { id: 3, searchText: "四。", replaceText: "肆。" },
+    { id: 4, searchText: "不在。", replaceText: "未保存。" },
+  ] }]);
+  assert.equal(result.updated, 1);
+  assert.deepEqual(result.missed.map(item => item.index).sort(), [2, 3, 4]);
+  assert.match(result.error, /第二章失败/);
+  assert.deepEqual(paragraphsOf(target, "a.xhtml"), ["壹。", "贰。"]);
+  assert.deepEqual(paragraphsOf(target, "b.xhtml"), ["三。", "四。"]);
+});
+
+test("跨列写回：相反目标顺序的并发批次串行读改写，不相互等待", { timeout: 5000 }, async (t) => {
+  const groups = textBatchFixture(t).slice(0, 2);
+  for (const group of groups) fs.appendFileSync(group.target, "\n\n末段。");
+  const reversed = groups.slice().reverse().map(({ target }) => ({
+    target, entries: [{ id: 2, searchText: "末段。", replaceText: "尾段。" }],
+  }));
+  const results = await Promise.all([applyTextReplacementBatch(groups), applyTextReplacementBatch(reversed)]);
+  assert.deepEqual(results.flat().map(result => result.updated), [1, 1, 1, 1]);
+  assert.deepEqual(groups.map(group => fs.readFileSync(group.target, "utf8")), ["改甲。\n\n尾段。", "改乙。\n\n尾段。"]);
 });
 
 test("解压 EPUB 备份失败时不修改任何正文，恢复后仍可写入", async (t) => {
